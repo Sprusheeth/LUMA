@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Luma.app"
           test -x "$app/Luma"
-          xcrun lipo -verify_arch arm64 "$app/Luma"
+          xcrun lipo "$app/Luma" -verify_arch arm64
           test -s "$app/register.js"
           plutil -lint "$app/Info.plist"
           for key in NSCameraUsageDescription NSMicrophoneUsageDescription NSPhotoLibraryAddUsageDescription; do
