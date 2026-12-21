@@ -93,9 +93,13 @@ struct Finder: View {
     @StateObject private var cam = Camera()
     @Environment(\.scenePhase) private var scenePhase
     @State private var macro = false
-    @State private var key = "Zoom", format = "JPEG", flash = "Off"
-    @State private var grid = true, lab = false
-    @State private var delay = 0, remaining = 0
+    @State private var key = "Zoom"
+    @State private var format = "JPEG"
+    @State private var flash = "Off"
+    @State private var grid = true
+    @State private var lab = false
+    @State private var delay = 0
+    @State private var remaining = 0
     @State private var timer: Task<Void, Never>?
     @State private var started: Date?
 
@@ -483,7 +487,8 @@ struct Lab:View {
     @Environment(\.dismiss) var dismiss
     @State private var picks:[PhotosPickerItem] = []
     @State private var columns = 2
-    @State private var stack = true, busy = false
+    @State private var stack = true
+    @State private var busy = false
     @State private var status = ""
     @State private var result:URL?
     @State private var preview:UIImage?
