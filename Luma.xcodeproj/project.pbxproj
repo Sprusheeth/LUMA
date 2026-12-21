@@ -1,0 +1,70 @@
+// !$*UTF8*$!
+{ archiveVersion = 1; classes = {}; objectVersion = 56; objects = {
+000000000000000000000061 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SweepPlan.swift; sourceTree = "<group>"; };
+000000000000000000000071 = { isa = PBXBuildFile; fileRef = 000000000000000000000061; };
+000000000000000000000060 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Alignment.swift; sourceTree = "<group>"; };
+000000000000000000000070 = { isa = PBXBuildFile; fileRef = 000000000000000000000060; };
+00000000000000000000000A = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Camera.swift; sourceTree = "<group>"; };
+000000000000000000000014 = { isa = PBXBuildFile; fileRef = 00000000000000000000000A; };
+00000000000000000000000B = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Luma.swift; sourceTree = "<group>"; };
+000000000000000000000015 = { isa = PBXBuildFile; fileRef = 00000000000000000000000B; };
+00000000000000000000000C = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Merge.swift; sourceTree = "<group>"; };
+000000000000000000000016 = { isa = PBXBuildFile; fileRef = 00000000000000000000000C; };
+00000000000000000000000D = { isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = register.js; sourceTree = "<group>"; };
+000000000000000000000017 = { isa = PBXBuildFile; fileRef = 00000000000000000000000D; };
+000000000000000000000001 = { isa = PBXProject; buildConfigurationList = 00000000000000000000001E; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en,Base); mainGroup = 000000000000000000000002; productRefGroup = 000000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (000000000000000000000006); };
+000000000000000000000002 = { isa = PBXGroup; children = (000000000000000000000003,000000000000000000000004); sourceTree = "<group>"; };
+000000000000000000000003 = { isa = PBXGroup; path = Source; children = (000000000000000000000061,000000000000000000000060,00000000000000000000000A,00000000000000000000000B,00000000000000000000000C,00000000000000000000000D); sourceTree = "<group>"; };
+000000000000000000000004 = { isa = PBXGroup; name = Products; children = (000000000000000000000005); sourceTree = "<group>"; };
+000000000000000000000005 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = Luma.app; sourceTree = BUILT_PRODUCTS_DIR; };
+000000000000000000000006 = { isa = PBXNativeTarget; name = Luma; productName = Luma; buildConfigurationList = 00000000000000000000001F; buildPhases = (000000000000000000000007,000000000000000000000008,000000000000000000000009); buildRules = (); dependencies = (); productReference = 000000000000000000000005; productType = "com.apple.product-type.application"; };
+000000000000000000000007 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000071,000000000000000000000070,000000000000000000000014,000000000000000000000015,000000000000000000000016); runOnlyForDeploymentPostprocessing = 0; };
+000000000000000000000008 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000017); runOnlyForDeploymentPostprocessing = 0; };
+000000000000000000000009 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+00000000000000000000001E = { isa = XCConfigurationList; buildConfigurations = (000000000000000000000028,000000000000000000000029); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+000000000000000000000028 = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
+SDKROOT = iphoneos;
+IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+CLANG_ENABLE_MODULES = YES;
+SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+}; };
+000000000000000000000029 = { isa = XCBuildConfiguration; name = Release; buildSettings = {
+SDKROOT = iphoneos;
+IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+CLANG_ENABLE_MODULES = YES;
+SWIFT_OPTIMIZATION_LEVEL = "-O";
+}; };
+00000000000000000000001F = { isa = XCConfigurationList; buildConfigurations = (00000000000000000000002A,00000000000000000000002B); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+00000000000000000000002A = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
+CODE_SIGN_STYLE = Automatic;
+PRODUCT_BUNDLE_IDENTIFIER = com.sprusheeth.LumaMacro;
+PRODUCT_NAME = Luma;
+SWIFT_VERSION = 5.0;
+TARGETED_DEVICE_FAMILY = 1;
+GENERATE_INFOPLIST_FILE = YES;
+MARKETING_VERSION = 0.3;
+CURRENT_PROJECT_VERSION = 3;
+INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save your photos and recordings to Photos.";
+INFOPLIST_KEY_NSCameraUsageDescription = "Frame and capture photos and videos.";
+INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record sound with video.";
+INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+}; };
+00000000000000000000002B = { isa = XCBuildConfiguration; name = Release; buildSettings = {
+CODE_SIGN_STYLE = Automatic;
+PRODUCT_BUNDLE_IDENTIFIER = com.sprusheeth.LumaMacro;
+PRODUCT_NAME = Luma;
+SWIFT_VERSION = 5.0;
+TARGETED_DEVICE_FAMILY = 1;
+GENERATE_INFOPLIST_FILE = YES;
+MARKETING_VERSION = 0.3;
+CURRENT_PROJECT_VERSION = 3;
+INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save your photos and recordings to Photos.";
+INFOPLIST_KEY_NSCameraUsageDescription = "Frame and capture photos and videos.";
+INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record sound with video.";
+INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+}; };
+}; rootObject = 000000000000000000000001; }

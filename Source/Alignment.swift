@@ -1,0 +1,67 @@
+import CoreImage
+import Foundation
+import JavaScriptCore
+
+extension Merge {
+    /// Match every candidate to the autofocus frame, never to a previous
+    /// estimate. Reject uncertain frames rather than accumulating drift.
+    func alignStack(_ images: [CIImage], js: JSContext) throws -> [CIImage] {
+        guard let reference = images.first, images.count >= 2,
+              let matcher = js.objectForKeyedSubscript("registerStack"), !matcher.isUndefined else {
+            throw Problem("Focus alignment needs two frames and the registration script.")
+        }
+        let rect = reference.extent
+        let longest = max(rect.width, rect.height)
+        guard images.allSatisfy({ $0.extent == rect }), rect.origin == .zero,
+              min(rect.width, rect.height) / longest >= 0.4 else {
+            throw Problem("Use matching focus frames with a standard photo aspect ratio.")
+        }
+        let widths = [min(160, Int(longest)), min(640, Int(longest))]
+        let dimensions = widths.map { side -> (Int, Int) in
+            let ratio = CGFloat(side) / longest
+            return (Int((rect.width * ratio).rounded()), Int((rect.height * ratio).rounded()))
+        }
+        let anchors = try dimensions.map { size in try plane(reference, size.0, size.1) }
+        var aligned = [reference]
+        var overlap = rect
+        for image in images.dropFirst() {
+            try Task.checkCancellation()
+            let transform = try autoreleasepool { () throws -> CGAffineTransform? in
+                var dx = 0.0, dy = 0.0, zoom = 1.0
+                for (index, size) in dimensions.enumerated() {
+                    let (w, h) = size
+                    let pixels = try plane(image, w, h)
+                    let estimate: [Double] = index == 0 ? [] : [dx * Double(w), dy * Double(h), zoom]
+                    let args: [Any] = [anchors[index], pixels, w, h, estimate]
+                    let output = matcher.call(withArguments: args)
+                    if js.exception != nil { throw Problem("Focus registration could not run.") }
+                    guard let values = output?.toArray() as? [NSNumber], values.count == 4 else { return nil }
+                    dx = values[0].doubleValue / Double(w)
+                    dy = values[1].doubleValue / Double(h)
+                    zoom = values[2].doubleValue
+                    guard abs(dx) <= 0.066, abs(dy) <= 0.066, abs(zoom - 1) <= 0.061 else { return nil }
+                }
+                // JavaScript estimates offsets from the image center in top-left
+                // image coordinates. Core Image's positive y direction is up.
+                let s = CGFloat(zoom)
+                let tx = (1 - s) * rect.midX + CGFloat(dx) * rect.width
+                let ty = (1 - s) * rect.midY - CGFloat(dy) * rect.height
+                return CGAffineTransform(a: s, b: 0, c: 0, d: s, tx: tx, ty: ty)
+            }
+            guard let transform else { continue }
+            aligned.append(image.transformed(by: transform))
+            overlap = overlap.intersection(rect.applying(transform))
+        }
+        guard aligned.count >= 2, aligned.count * 2 >= images.count else {
+            throw Problem("Not enough frames matched. Use a textured subject and keep the phone still.")
+        }
+        // Round inward and exclude interpolated border pixels. A CGRect.integral
+        // expansion could otherwise introduce an empty row into the fused image.
+        let x = ceil(overlap.minX) + 2
+        let y = ceil(overlap.minY) + 2
+        let crop = CGRect(x: x, y: y, width: floor(overlap.maxX) - 2 - x,
+                          height: floor(overlap.maxY) - 2 - y)
+        guard crop.width >= 64, crop.height >= 64 else { throw Problem("Not enough common image area.") }
+        return aligned.map { $0.cropped(to: crop).transformed(by: .init(translationX: -x, y: -y)) }
+    }
+}

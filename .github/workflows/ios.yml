@@ -1,0 +1,87 @@
+name: Luma iPhone build
+
+"on":
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build-ios]')
+    runs-on: macos-15
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out selected commit
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Check toolchain, project and registration
+        run: |
+          set -euo pipefail
+          if [[ -d /Applications/Xcode_26.3.app/Contents/Developer ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          node --version
+          plutil -lint Luma.xcodeproj/project.pbxproj
+          node test.cjs
+          node alignment.test.cjs
+          node verify.cjs
+
+      - name: Test focus planning and image fusion on macOS
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx swiftc -swift-version 5 Source/SweepPlan.swift Tests/PlanTests.swift -o /tmp/plan-tests
+          /tmp/plan-tests
+          xcrun --sdk macosx swiftc -swift-version 5 Source/SweepPlan.swift Source/Alignment.swift Source/Merge.swift Tests/MergeTests.swift -o /tmp/merge-tests
+          /tmp/merge-tests
+
+      - name: Build for physical iPhones without signing
+        run: |
+          set -euo pipefail
+          xcodebuild -project Luma.xcodeproj -scheme Luma \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+
+      - name: Verify device app and package unsigned IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Luma.app"
+          test -x "$app/Luma"
+          xcrun lipo -verify_arch arm64 "$app/Luma"
+          test -s "$app/register.js"
+          plutil -lint "$app/Info.plist"
+          for key in NSCameraUsageDescription NSMicrophoneUsageDescription NSPhotoLibraryAddUsageDescription; do
+            test -n "$(plutil -extract "$key" raw -o - "$app/Info.plist")"
+          done
+          mkdir -p "$RUNNER_TEMP/package/Payload" "$GITHUB_WORKSPACE/output"
+          cd "$RUNNER_TEMP/package"
+          ditto "$app" Payload/Luma.app
+          ipa="$GITHUB_WORKSPACE/output/Luma-unsigned.ipa"
+          ditto -c -k --norsrc --keepParent Payload "$ipa"
+          unzip -tq "$ipa"
+          unzip -Z1 "$ipa" | grep -Fx 'Payload/Luma.app/Luma'
+          cd "$GITHUB_WORKSPACE/output"
+          shasum -a 256 Luma-unsigned.ipa > SHA256.txt
+          echo "$GITHUB_SHA" > commit.txt
+          xcodebuild -version >> commit.txt
+          cat SHA256.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the build for seven days
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: Luma-iPhone-unsigned
+          path: output/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
