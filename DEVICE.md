@@ -1,4 +1,4 @@
-# PHOTERYN 0.5 device checklist
+# PHOTERYN 0.6 device checklist
 
 Use a standard iPhone 17. Record the build SHA, iOS version, lens, actual dimensions, lighting, thermal state and repeat count. These checks still require a device.
 
@@ -11,5 +11,8 @@ Use a standard iPhone 17. Record the build SHA, iOS version, lens, actual dimens
 7. Import an ordered focus series and a two-column mosaic. Export and reopen the PNG. Inspect colour profile, dimensions and tile boundaries. Check mismatched and oversized photos.
 8. Switch between SDR and HDR where supported. Check the saved codec, dimensions, frame timestamps, 10-bit HLG tags, audio and colour on SDR and HDR displays. Return to Photo and verify a normal capture. Change WB and ISO independently and check that Auto AE leaves WB unchanged.
 9. Test camera and Photos denial and restoration. Interrupt a save on a test device, relaunch and retry. Confirm successful imports disappear from pending storage. Check free space and thermal state during repeated stacks.
+
+10. Check Gallery → Settings for 0.6 (Build 6). Capture a direct Macro Single with Detail on. Match the identifier in Gallery and Photos, compare original and result, and inspect each at full resolution in Photos. Swipe to remove local history and verify both Photos assets remain. Turn history off and verify new captures still save. Check a deferred shot with Detail off and restart to confirm preferences persist.
+11. Compare a grey knit, white mesh, a printed grid and a reflective dial under fixed light on a support. Keep the angle, field of view, focus target and subject distance constant. Compare shadow brightness, white clipping, letter edges, straight lines and ringing against both the original and Apple Camera. Inspect displacement separately from defocus. Record single vs stack and requested vs delivered size. Log peak memory, free storage, time and thermal pressure during a full-resolution seven-plane stack and a ten-frame import. Check first-frame fallback with insufficient temporary storage.
 
 Report capture-to-save delay, failures and artifacts alongside successful images. A passing build alone establishes no improvement in real-world image quality.

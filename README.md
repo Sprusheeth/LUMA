@@ -1,8 +1,14 @@
-# PHOTERYN 0.5
+# PHOTERYN 0.6
 
 Light. Preserved.
 
 An iPhone camera for photographs, automatic stacking, imported image merges and video. The baseline device is the standard iPhone 17. Build with Xcode 26 or newer. The project and signing identifier retain their historic Luma names for upgrade compatibility.
+
+## Gallery and Settings
+
+Tap Gallery next to the shutter. Switch between Gallery, Merge and Settings, or open Settings directly from the sliders menu. App version shows the installed release and build number. Gallery tracks new successful saves locally, including the mode, version, dimensions when available, and paired previews. It uses add-only Photos access. Swipe a row to remove its local record. Turning off history stops future recording. Deleting a file in Photos does not erase its local preview. Video and deferred captures have text records. Use Photos for full-resolution inspection.
+
+Detail is on by default. A direct JPEG or HEIF capture saves both the untouched original and a developed 16-bit Display P3 SDR PNG. The processor measures shadow levels, lifts darker tones with a highlight roll-off and adjusts luminance detail in textured regions. Stacks apply the same finish after fusion. RAW and deferred proxies bypass development. Disable Detail to allow deferred delivery on compatible lenses. Switching this setting resets manual adjustments on a single-shot camera. Large PNGs take time and storage. Capture failures may leave just the original, so check the save message and Gallery.
 
 ## Viewfinder
 
@@ -10,7 +16,7 @@ The upper capsule selects format and resolution. The sliders menu contains a gri
 
 | Mode | Operation |
 | --- | --- |
-| Photo | Auto requests maximum detail in bright light at 1/120 s or faster, ISO 250 or lower and flash off. Balanced prefers an intermediate resolution when possible. Maximum requests the largest eligible dimensions. HEIF is preferred on first launch. The menu reports the last direct photo's pixel dimensions. A deferred capture finishes in Photos. |
+| Photo | Auto requests maximum detail in bright light at 1/120 s or faster, ISO 250 or lower and flash off. Balanced prefers an intermediate resolution when possible. Maximum is the default and requests the largest eligible dimensions. HEIF is preferred on first launch. The menu reports the last direct photo's pixel dimensions. A deferred capture finishes in Photos. |
 | Studio | Hold still and press once. The main camera captures four same-focus exposures, or three under constrained conditions. Matching areas are averaged in linear light. Disagreement reduces the contribution of other frames. |
 | Macro | Single opens on the autofocus Ultra Wide. Tap to focus and use the timer. For static subjects with several depths, select Focus Stack and tap the detail to preserve. The lens sweeps electronically through three, five or seven planes. |
 | Video | Tap the format summary to choose supported SDR or HLG profiles, resolution, frame rate and codec. Auto prefers HEVC. Changing profile resets manual controls. Check for the silent indicator and verify saved tracks on the phone. |
@@ -21,9 +27,9 @@ The local Auto button releases only the selected setting, with ISO and shutter c
 
 ## Files and recovery
 
-Studio and Macro Focus Stack use JPEG inputs near 12 MP per frame where supported. Aligned frames are cropped to common coverage. The 16-bit Display P3 PNG is an SDR processing output. Its bit depth does not change the precision of the source or imply HDR. Fast movement, parallax, clipped channels and moving reflections can still cause artifacts. Inspect small text, texture and transitions against a single shot.
+Studio and Macro Focus Stack request quality-prioritized JPEGs at the largest eligible immediate dimensions. Aligned frames are cropped to common coverage. The 16-bit Display P3 PNG is an SDR processing output. Its bit depth does not change the precision of the source or imply HDR. Fast movement, parallax, clipped channels and moving reflections can still cause artifacts. Inspect small text, texture and transitions against a single shot.
 
-For imported frames, open Merge. Select matching photos in order for a focus stack or overlapping grid, then export the resulting PNG before closing. Focus stacks accept at most 100 million input pixels in total. The app processes images locally.
+For imported frames, open Gallery → Merge. Select matching photos in order for a focus stack or overlapping grid, then export the resulting PNG before closing. Focus stacks decode one frame at a time and use temporary storage for strip accumulators and a mapped pixel file. The old 9-image, 52 MP input, 100 MP stack and 110 MP mosaic caps are removed. Allow roughly 32 bytes per aligned pixel for Studio scratch and result files together, plus the sources and exported file. iOS, free storage, thermal state, decoding, format and Core Image limits still apply. A mosaic still references all its inputs. The app processes images locally.
 
 A pending camera save is staged in private application storage when space permits. Use Retry save promptly after granting Photos access. iOS may expire the resources behind a deferred proxy. Save first JPEG too is on by default. It saves the autofocus reference alongside the composite. If merging fails after acquisition, the app tries to save that reference alone. Other frames are temporary. A crash between import and cleanup can leave a duplicate pending. Do not uninstall with pending captures.
 

@@ -42,13 +42,10 @@ enum PlanTests {
                 checked += 1
             }
         }
-        for pixels in [12_192_768, 14_285_714, 14_285_715, 16_000_000] {
-            let plan = SweepPlan(center: 0.5, exposureSeconds: 1.0/200, iso: 100,
-                                 constrained: false, framePixels: pixels)
-            precondition(plan.positions.count == (pixels <= 14_285_714 ? 7 : 5))
-            precondition(plan.positions.count * pixels <= SweepPlan.stackPixelLimit)
-            checked += 1
-        }
+        precondition(SweepPlan.supportsImmediate(8064 * 6048))
+        precondition(SweepPlan.supportsImmediate(4032 * 3024))
+        precondition(!SweepPlan.supportsImmediate(5712 * 4284))
+        precondition(!SweepPlan.supportsImmediate(0))
         print("Passed \(checked) focus sweep cases.")
     }
 }

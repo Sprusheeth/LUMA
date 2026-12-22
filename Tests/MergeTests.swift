@@ -105,7 +105,41 @@ enum MergeTests {
         return Double(sum)/Double(127*128)
     }
 
+    static func verifyDetail() throws {
+        let area = CGRect(x:0,y:0,width:512,height:320)
+        let dark = CIImage(color:CIColor(red:0.21,green:0.21,blue:0.21)).cropped(to:area)
+        let bright = CIImage(color:.white).cropped(to:CGRect(x:416,y:0,width:96,height:320))
+        let field = bright.composited(over:dark)
+        let developed = try engine.develop(field)
+        let a = try engine.plane(field,128,80)
+        let b = try engine.plane(developed,128,80)
+        let p = 40 * 128
+        print("Shadow sample",a[p+20],b[p+20],"white",b[p+118])
+        precondition(b[p+20] > a[p+20] + 9 && b[p+118] >= 252)
+        let source = fixture(leftSharp:true)
+        let before = try energy(source,left:true)
+        let after = try energy(engine.develop(source),left:true)
+        print("Texture before and after Detail",before,after)
+        precondition(after > before * 0.95 && after < before * 1.8)
+        let original = engine.ci.jpegRepresentation(of:field,colorSpace:rgb,options:[:])
+        guard let original else { throw Problem("No JPEG") }
+        let url = try engine.developPhoto(original)
+        defer { try? FileManager.default.removeItem(at:url) }
+        guard let result = CIImage(contentsOf:url), result.extent == area else { throw Problem("Detail size changed") }
+    }
+
+    static func verifyLargeStack() throws {
+        let rect = CGRect(x:0,y:0,width:3200,height:3000)
+        let frame = CIImage(color:CIColor(red:0.5,green:0.5,blue:0.5)).cropped(to:rect)
+        let result = try engine.fuse(Array(repeating:frame,count:11),studio:true)
+        let samples = try engine.plane(result,160,150)
+        precondition(result.extent == rect && samples.allSatisfy { $0 > 85 && $0 < 210 })
+        print("Large stack passed, 11 frames, 105.6 million input pixels")
+    }
+
     static func main() throws {
+        try verifyDetail()
+        try verifyLargeStack()
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)

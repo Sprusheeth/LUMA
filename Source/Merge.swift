@@ -34,37 +34,84 @@ struct Merge {
         return Array(UnsafeBufferPointer(start: p.assumingMemoryBound(to: UInt8.self),count: w*h))
     }
 
-    func run(_ urls: [URL], columns: Int, scriptURL: URL? = nil, studio: Bool = false) throws -> URL {
+    // Map shadows in linear light. Blend by the brightest channel so a gold
+    // surface or coloured highlight keeps its hue. Black stays black. For peak
+    // x the gain is 1 + (2^ev - 1)(1-x)^3, with unit gain at white.
+    func develop(_ image: CIImage) throws -> CIImage {
+        let bounds = image.extent
+        let sample = try plane(image,128,96).sorted()
+        let median = Double(sample[sample.count / 2])
+        let low = Double(sample[sample.count / 5])
+        let dark = min(1, max(0, (146 - median) / 100))
+        let shadows = min(1, max(0, (72 - low) / 56))
+        let ev = 0.10 + 0.85 * dark + 0.32 * shadows
+        let peak = image.applyingFilter("CIMaximumComponent")
+        let curve = CIVector(x:1, y:-3, z:3, w:-1)
+        let mask = peak.applyingFilter("CIColorPolynomial", parameters: [
+            "inputRedCoefficients":curve, "inputGreenCoefficients":curve, "inputBlueCoefficients":curve])
+        let lifted = image.applyingFilter("CIExposureAdjust", parameters:[kCIInputEVKey:ev])
+            .applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey:image, kCIInputMaskImageKey:mask])
+        // Use local bandpass energy to avoid sharpening flat shadows. Taper
+        // very strong edges to reduce ringing on lettering and speculars.
+        let energy = focusMap(lifted)
+        let band = CIVector(x:-0.06, y:48, z:-220, w:0)
+        let texture = energy.applyingFilter("CIColorPolynomial", parameters:[
+            "inputRedCoefficients":band, "inputGreenCoefficients":band, "inputBlueCoefficients":band])
+            .applyingFilter("CIColorClamp", parameters: [
+                "inputMinComponents":CIVector(x:0,y:0,z:0,w:1),
+                "inputMaxComponents":CIVector(x:1,y:1,z:1,w:1)])
+        let sharp = lifted.clampedToExtent().applyingFilter("CISharpenLuminance",
+            parameters:[kCIInputSharpnessKey:0.42]).cropped(to:bounds)
+        return sharp.applyingFilter("CIBlendWithMask",parameters:[
+            kCIInputBackgroundImageKey:lifted, kCIInputMaskImageKey:texture]).cropped(to:bounds)
+    }
+
+    func developPhoto(_ bytes: Data) throws -> URL {
+        guard let image = CIImage(data:bytes,options:[.applyOrientationProperty:true]) else {
+            throw Problem("Cannot read the original.")
+        }
+        let upright = image.transformed(by:.init(translationX:-image.extent.minX,y:-image.extent.minY))
+        return try export(develop(upright), bounds:upright.extent)
+    }
+
+    func run(_ urls: [URL], columns: Int, scriptURL: URL? = nil, studio: Bool = false,
+             enhance: Bool = false) throws -> URL {
         guard !studio || columns == 0 else { throw Problem("Studio needs a single, fixed composition.") }
-        guard (2...9).contains(urls.count), columns >= 0, columns <= urls.count,
+        guard urls.count >= 2, columns >= 0, columns <= urls.count,
               columns == 0 || urls.count.isMultiple(of: columns) else {
-            throw Problem("Use 2–9 frames and complete mosaic rows.")
+            throw Problem("Use at least two frames and complete mosaic rows.")
         }
         guard let js = JSContext(),
               let code = scriptURL ?? Bundle.main.url(forResource: "register",withExtension: "js") else {
             throw Problem("Select at least two frames and check the app resources.")
         }
         js.evaluateScript(try String(contentsOf: code,encoding: .utf8))
-        let images = try urls.map { url -> CIImage in
+        let inputLimit = ci.inputImageMaximumSize()
+        func open(_ url: URL) throws -> CIImage {
             guard let im = CIImage(contentsOf: url,options: [.applyOrientationProperty: true]),
                   im.extent.width >= 128, im.extent.height >= 128,
-                  im.extent.width*im.extent.height <= 52_000_000 else {
-                throw Problem("Use JPEG or HEIF images from 128 px per side up to 52 MP.")
+                  im.extent.width <= inputLimit.width, im.extent.height <= inputLimit.height else {
+                throw Problem("Use images at least 128 pixels per side within this device’s rendering limits.")
             }
             return im.transformed(by: .init(translationX: -im.extent.minX,y: -im.extent.minY))
         }
+        if columns == 0 {
+            let plan = try registration(count:urls.count, js:js) { try open(urls[$0]) }
+            ci.clearCaches()
+            let fused = try accumulate(frameCount:plan.frames.count, extent:CGRect(origin:.zero,size:plan.crop.size),
+                                       studio:studio) { index in
+                let next = plan.frames[index]
+                return plan.apply(try open(urls[next.index]), transform:next.transform)
+            }
+            let result = enhance ? try develop(fused) : fused
+            return try export(result, bounds:result.extent)
+        }
+        let images = try urls.map(open)
         let rect = images[0].extent
         guard images.allSatisfy({$0.extent == rect}) else { throw Problem("Choose matching dimensions and orientation.") }
-        guard max(rect.width,rect.height) <= 16384, min(rect.width,rect.height)*96 >= max(rect.width,rect.height) else {
-            throw Problem("Use a smaller image with a conventional aspect ratio.")
-        }
-        if columns == 0 {
-            guard rect.width * rect.height * CGFloat(images.count) <= CGFloat(SweepPlan.stackPixelLimit) else {
-                throw Problem("Focus stacks support up to 100 MP across all inputs. Try fewer or smaller frames.")
-            }
-            let registered = try alignStack(images, js: js)
-            let fused = try fuse(registered, studio: studio)
-            return try export(fused, bounds: fused.extent)
+        guard min(rect.width,rect.height)*96 >= max(rect.width,rect.height) else {
+            throw Problem("Choose a conventional aspect ratio for registration.")
         }
         var points = [CGPoint.zero]
         for i in 1..<images.count {
@@ -112,9 +159,9 @@ struct Merge {
             let next = images[i].transformed(by: .init(translationX: p.x,y: p.y))
             let r = next.extent
             bounds = bounds.union(r)
-            guard !bounds.isEmpty, bounds.width*bounds.height <= 110_000_000,
-                  max(bounds.width,bounds.height) <= 16384 else {
-                throw Problem("Output exceeds the 110 MP or 16,384 px limit. Try fewer or smaller frames.")
+            let limit = ci.outputImageMaximumSize()
+            guard !bounds.isEmpty, bounds.width <= limit.width, bounds.height <= limit.height else {
+                throw Problem("This mosaic exceeds the device’s rendering dimensions.")
             }
             do {
                 var tile = next
@@ -161,17 +208,19 @@ struct Merge {
         return 1 - t * t * (3 - 2 * t)
     }
 
-    // Weighted sum divided by total confidence in linear light. Only one
-    // strip of scratch storage is needed, independent of stack depth.
-    // The final RGBA output and decoder surfaces still scale with resolution.
     func fuse(_ frames: [CIImage], studio: Bool = false) throws -> CIImage {
-        guard frames.count >= 2, let first = frames.first,
-              first.extent.origin == .zero, first.extent == first.extent.integral,
-              !first.extent.isEmpty, frames.allSatisfy({ $0.extent == first.extent }),
+        guard let first = frames.first else { throw Problem("Missing reference image.") }
+        return try accumulate(frameCount:frames.count, extent:first.extent, studio:studio) { frames[$0] }
+    }
+
+    private func accumulate(frameCount: Int, extent: CGRect, studio: Bool,
+                            load: (Int) throws -> CIImage) throws -> CIImage {
+        guard frameCount >= 2, extent.origin == .zero, extent == extent.integral,
+              !extent.isEmpty, extent.width * extent.height < CGFloat(Int.max / 24),
               let space = CGColorSpace(name: CGColorSpace.linearDisplayP3) else {
-            throw Problem("Need at least two aligned frames with matching bounds.")
+            throw Problem("Need at least two aligned frames with valid bounds.")
         }
-        let width = Int(first.extent.width), height = Int(first.extent.height)
+        let width = Int(extent.width), height = Int(extent.height)
         let rowBytes = width * 8
         let stripHeight = max(1, 262_144 / width)
         // Core Image's Y axis points up. Check bitmap row order once so a
@@ -198,73 +247,122 @@ struct Merge {
         let flip = bytes[0] < 32768
         // Studio keeps focus fixed. A sharpness score would reward noise.
         // Compare both point colour and local average against the anchor.
-        let maps = studio ? frames : frames.map { focusMap($0) }
-        let means = frames.map { $0.clampedToExtent().applyingGaussianBlur(sigma: 4).cropped(to: $0.extent) }
         let weights = Self.weights, confidence = Self.confidence
-        var result = Data(count: rowBytes * height)
-        try result.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) throws -> Void in
-            let output = raw.bindMemory(to: UInt16.self)
-            for y in stride(from: 0, to: height, by: stripHeight) {
-                let rows = min(stripHeight, height - y)
-                let bounds = CGRect(x: 0, y: y, width: width, height: rows)
-                let count = width * rows
-                var sums = [SIMD4<Float>](repeating: .zero, count: count)
-                var color = [UInt16](repeating: 0, count: count * 4)
-                var score = [UInt8](repeating: 0, count: count * 4)
-                var mean = score, anchor = score
-                var anchorPoint = [UInt8]()
-                for i in frames.indices {
+        // Persist anchor bytes and running sums by strip, regardless of frame
+        // count. An I/O failure throws back to the original capture.
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+        func openScratch(_ name: String) throws -> FileHandle {
+            let url = folder.appendingPathComponent(name)
+            guard fm.createFile(atPath:url.path,contents:nil) else { throw Problem("Check free storage.") }
+            return try FileHandle(forUpdating:url)
+        }
+        let scratch = try openScratch("accumulator")
+        defer { try? scratch.close() }
+        let final = try openScratch("pixels")
+        defer { try? final.close() }
+        func read<T>(_ array: inout [T]) throws {
+            try array.withUnsafeMutableBytes { buffer in
+                guard let bytes = try scratch.read(upToCount:buffer.count), bytes.count == buffer.count else {
+                    throw Problem("Incomplete processing file. Check storage.")
+                }
+                bytes.copyBytes(to:buffer)
+            }
+        }
+        func write<T>(_ array: [T], to file:FileHandle) throws {
+            try array.withUnsafeBytes { try file.write(contentsOf:Data($0)) }
+        }
+        for i in 0..<frameCount {
+            try Task.checkCancellation()
+            try autoreleasepool {
+                let frame = try load(i)
+                guard frame.extent == extent else { throw Problem("Frame dimensions changed.") }
+                let map = studio ? frame : focusMap(frame)
+                let blurred = frame.clampedToExtent().applyingGaussianBlur(sigma:4).cropped(to:extent)
+                for y in stride(from:0, to:height, by:stripHeight) {
                     try Task.checkCancellation()
-                    autoreleasepool {
+                    try autoreleasepool {
+                        let rows = min(stripHeight, height - y)
+                        let bounds = CGRect(x:0, y:y, width:width, height:rows)
+                        let count = width * rows
+                        var sums = [SIMD4<Float>](repeating:.zero, count:count)
+                        var color = [UInt16](repeating:0,count:count * 4)
+                        var score = [UInt8](repeating:0,count:count * 4)
+                        var mean = score, anchor = score, anchorPoint = score
+                        let strideBytes = MemoryLayout<SIMD4<Float>>.stride + (studio ? 8 : 4)
+                        let start = UInt64(y * width * strideBytes)
+                        try scratch.seek(toOffset:start)
+                        if i > 0 {
+                            try read(&anchor)
+                            if studio { try read(&anchorPoint) }
+                            try read(&sums)
+                        }
                         color.withUnsafeMutableBytes { buf in
-                            ci.render(frames[i], toBitmap: buf.baseAddress!, rowBytes: rowBytes,
+                            ci.render(frame, toBitmap: buf.baseAddress!, rowBytes: rowBytes,
                                       bounds: bounds, format: .RGBA16, colorSpace: space)
                         }
                         score.withUnsafeMutableBytes { buf in
-                            ci.render(maps[i], toBitmap: buf.baseAddress!, rowBytes: width * 4,
+                            ci.render(map, toBitmap: buf.baseAddress!, rowBytes: width * 4,
                                       bounds: bounds, format: .RGBA8, colorSpace: display)
                         }
                         mean.withUnsafeMutableBytes { buf in
-                            ci.render(means[i], toBitmap: buf.baseAddress!, rowBytes: width * 4,
+                            ci.render(blurred, toBitmap: buf.baseAddress!, rowBytes: width * 4,
                                       bounds: bounds, format: .RGBA8, colorSpace: display)
                         }
-                    }
-                    if i == 0 { anchor = mean }
-                    if studio && i == 0 { anchorPoint = score }
-                    for p in 0..<count {
-                        let j = p * 4
-                        let delta = max(abs(Int(mean[j]) - Int(anchor[j])),
-                                        abs(Int(mean[j+1]) - Int(anchor[j+1])),
-                                        abs(Int(mean[j+2]) - Int(anchor[j+2])))
-                        let weight: Float
-                        if studio {
-                            let pointDelta = max(abs(Int(score[j]) - Int(anchorPoint[j])),
-                                                 abs(Int(score[j+1]) - Int(anchorPoint[j+1])),
-                                                 abs(Int(score[j+2]) - Int(anchorPoint[j+2])))
-                            // Identical weights over stable areas, then a soft
-                            // transition to the original as evidence diverges.
-                            weight = confidence[max(delta, pointDelta)]
-                        } else {
-                            weight = weights[Int(score[j])] * confidence[delta]
+                        if i == 0 { anchor = mean }
+                        if studio && i == 0 { anchorPoint = score }
+                        for p in 0..<count {
+                            let j = p * 4
+                            let delta = max(abs(Int(mean[j]) - Int(anchor[j])),
+                                            abs(Int(mean[j+1]) - Int(anchor[j+1])),
+                                            abs(Int(mean[j+2]) - Int(anchor[j+2])))
+                            let weight: Float
+                            if studio {
+                                let pointDelta = max(abs(Int(score[j]) - Int(anchorPoint[j])),
+                                                     abs(Int(score[j+1]) - Int(anchorPoint[j+1])),
+                                                     abs(Int(score[j+2]) - Int(anchorPoint[j+2])))
+                                // Identical weights over stable areas, then a soft
+                                // transition to the original as evidence diverges.
+                                weight = confidence[max(delta, pointDelta)]
+                            } else {
+                                weight = weights[Int(score[j])] * confidence[delta]
+                            }
+                            let rgb = SIMD4<Float>(Float(color[j]), Float(color[j+1]), Float(color[j+2]), 1)
+                            sums[p] += rgb * weight
                         }
-                        let rgb = SIMD4<Float>(Float(color[j]), Float(color[j+1]), Float(color[j+2]), 1)
-                        sums[p] += rgb * weight
+                        if i < frameCount - 1 {
+                            if i == 0 {
+                                try write(anchor,to:scratch)
+                                if studio { try write(anchorPoint,to:scratch) }
+                            } else {
+                                try scratch.seek(toOffset:start + UInt64(count * (studio ? 8 : 4)))
+                            }
+                            try write(sums,to:scratch)
+                        } else {
+                            try final.seek(toOffset:UInt64((bottomFirst ? y : height-y-rows) * rowBytes))
+                            var output = [UInt16](repeating:0,count:count * 4)
+                            for p in 0..<count {
+                                let j = 4 * p
+                                let sum = sums[p]
+                                // The anchor always has positive weight, even over a flat field.
+                                let scale = 1 / sum.w
+                                output[j]   = UInt16(clamping: Int((sum.x * scale).rounded()))
+                                output[j+1] = UInt16(clamping: Int((sum.y * scale).rounded()))
+                                output[j+2] = UInt16(clamping: Int((sum.z * scale).rounded()))
+                                output[j+3] = UInt16.max
+                            }
+                            try write(output,to:final)
+                        }
                     }
-                }
-                let offset = (bottomFirst ? y : height - y - rows) * width * 4
-                for p in 0..<count {
-                    let j = offset + 4 * p
-                    let sum = sums[p]
-                    // The anchor always has positive weight, even over a flat field.
-                    let scale = 1 / sum.w
-                    output[j]   = UInt16(clamping: Int((sum.x * scale).rounded()))
-                    output[j+1] = UInt16(clamping: Int((sum.y * scale).rounded()))
-                    output[j+2] = UInt16(clamping: Int((sum.z * scale).rounded()))
-                    output[j+3] = UInt16.max
                 }
             }
+            ci.clearCaches()
         }
-        let output = CIImage(bitmapData: result, bytesPerRow: rowBytes, size: first.extent.size,
+        let result = try Data(contentsOf: folder.appendingPathComponent("pixels"), options:.alwaysMapped)
+        guard result.count == rowBytes * height else { throw Problem("Incomplete image output.") }
+        let output = CIImage(bitmapData: result, bytesPerRow: rowBytes, size: extent.size,
                              format: .RGBA16, colorSpace: space)
         return flip ? output.oriented(.downMirrored) : output
     }

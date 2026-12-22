@@ -11,16 +11,17 @@ enum CapturePolicy {
 struct SweepPlan {
     let positions: [Float]
 
-    static let stackPixelLimit = 100_000_000
+    // Intermediate photo sizes require deferred delivery. A stack needs final files.
+    static func supportsImmediate(_ pixels: Int) -> Bool {
+        pixels > 0 && (pixels <= 16_000_000 || pixels > 26_000_000)
+    }
 
-    init(center: Float, exposureSeconds: Double, iso: Float, constrained: Bool,
-         framePixels: Int = 12_000_000) {
+    init(center: Float, exposureSeconds: Double, iso: Float, constrained: Bool) {
         let count: Int
         if constrained || !exposureSeconds.isFinite || exposureSeconds <= 0 ||
             !iso.isFinite || iso <= 0 || exposureSeconds >= 1.0 / 40 || iso >= 800 {
             count = 3
-        } else if exposureSeconds <= 1.0 / 120 && iso <= 250 &&
-                    framePixels <= Self.stackPixelLimit / 7 {
+        } else if exposureSeconds <= 1.0 / 120 && iso <= 250 {
             count = 7
         } else {
             count = 5

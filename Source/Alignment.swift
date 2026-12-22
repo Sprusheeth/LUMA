@@ -6,13 +6,28 @@ extension Merge {
     /// Match every candidate to the autofocus frame, never to a previous
     /// estimate. Reject uncertain frames rather than accumulating drift.
     func alignStack(_ images: [CIImage], js: JSContext) throws -> [CIImage] {
-        guard let reference = images.first, images.count >= 2,
+        let plan = try registration(count: images.count, js: js) { images[$0] }
+        return plan.frames.map { plan.apply(images[$0.index], transform: $0.transform) }
+    }
+
+    struct Registration {
+        let frames: [(index: Int, transform: CGAffineTransform)]
+        let crop: CGRect
+        func apply(_ image: CIImage, transform: CGAffineTransform) -> CIImage {
+            let aligned = transform.isIdentity ? image : image.transformed(by: transform)
+            return aligned.cropped(to: crop).transformed(by: .init(translationX: -crop.minX, y: -crop.minY))
+        }
+    }
+
+    // Retain transforms and small samples only. Release each decoder before opening the next.
+    func registration(count: Int, js: JSContext, load: (Int) throws -> CIImage) throws -> Registration {
+        guard count >= 2,
               let matcher = js.objectForKeyedSubscript("registerStack"), !matcher.isUndefined else {
             throw Problem("Focus alignment needs two frames and the registration script.")
         }
-        let rect = reference.extent
+        let rect = try autoreleasepool { try load(0).extent }
         let longest = max(rect.width, rect.height)
-        guard images.allSatisfy({ $0.extent == rect }), rect.origin == .zero,
+        guard rect.origin == .zero,
               min(rect.width, rect.height) / longest >= 0.4 else {
             throw Problem("Use matching focus frames with a standard photo aspect ratio.")
         }
@@ -21,12 +36,17 @@ extension Merge {
             let ratio = CGFloat(side) / longest
             return (Int((rect.width * ratio).rounded()), Int((rect.height * ratio).rounded()))
         }
-        let anchors = try dimensions.map { size in try plane(reference, size.0, size.1) }
-        var aligned = [reference]
+        let anchors = try autoreleasepool {
+            let reference = try load(0)
+            return try dimensions.map { size in try plane(reference, size.0, size.1) }
+        }
+        var aligned: [(Int,CGAffineTransform)] = [(0,.identity)]
         var overlap = rect
-        for image in images.dropFirst() {
+        for frameIndex in 1..<count {
             try Task.checkCancellation()
             let transform = try autoreleasepool { () throws -> CGAffineTransform? in
+                let image = try load(frameIndex)
+                guard image.extent == rect else { throw Problem("Choose matching dimensions and orientation.") }
                 var dx = 0.0, dy = 0.0, zoom = 1.0, roll = 0.0
                 for (index, size) in dimensions.enumerated() {
                     let (w, h) = size
@@ -60,7 +80,7 @@ extension Merge {
             #if os(macOS)
             FileHandle.standardError.write(Data("Estimated transform \(transform)\n".utf8))
             #endif
-            aligned.append(transform.isIdentity ? image : image.transformed(by: transform))
+            aligned.append((frameIndex, transform))
             // A rotated bounding box includes empty corners. Inset both
             // axes until every corner maps inside the source rectangle.
             let scale = hypot(transform.a, transform.b)
@@ -70,7 +90,7 @@ extension Merge {
             let h = scale * rect.height - 2 * margin
             overlap = overlap.intersection(CGRect(x: centre.x-w/2, y: centre.y-h/2, width: w, height: h))
         }
-        guard aligned.count >= 2, aligned.count * 2 >= images.count else {
+        guard aligned.count >= 2, aligned.count * 2 >= count else {
             throw Problem("Not enough frames matched. Use a textured subject and keep the phone still.")
         }
         // Round inward and exclude interpolated border pixels. A CGRect.integral
@@ -80,6 +100,6 @@ extension Merge {
         let crop = CGRect(x: x, y: y, width: floor(overlap.maxX) - 2 - x,
                           height: floor(overlap.maxY) - 2 - y)
         guard crop.width >= 64, crop.height >= 64 else { throw Problem("Not enough common image area.") }
-        return aligned.map { $0.cropped(to: crop).transformed(by: .init(translationX: -x, y: -y)) }
+        return Registration(frames: aligned, crop: crop)
     }
 }

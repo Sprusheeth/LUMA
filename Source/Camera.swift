@@ -2,6 +2,7 @@ import AVFoundation
 import Photos
 import SwiftUI
 import ImageIO
+import UniformTypeIdentifiers
 
 struct MovieProfile: Hashable {
     let width: Int32
@@ -79,6 +80,65 @@ private enum CaptureStore {
     }
 }
 
+// Keep a local, removable index without reading the user's photo library.
+struct CaptureEntry: Codable, Identifiable {
+    let id: UUID
+    let date: Date
+    let mode: String
+    let note: String
+    let size: String
+    let version: String
+    static var buildLabel: String {
+        let release = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "–"
+        let build = Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "–"
+        return "\(release) (Build \(build))"
+    }
+    var stem: String { "PHOTERYN-" + mode.replacingOccurrences(of:" ",with:"-") + "-" + String(id.uuidString.prefix(8)) }
+    static var directory: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("CaptureHistory",isDirectory:true)
+    }
+    func path(_ suffix:String) -> URL {
+        Self.directory.appendingPathComponent(id.uuidString + suffix)
+    }
+    static var enabled: Bool { UserDefaults.standard.object(forKey:"photeryn.history") as? Bool ?? true }
+
+    static func list() -> [CaptureEntry] {
+        let urls = (try? FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil)) ?? []
+        return urls.filter { $0.pathExtension == "json" }.compactMap { file -> CaptureEntry? in
+            try? JSONDecoder().decode(CaptureEntry.self,from:Data(contentsOf:file))
+        }.sorted { $0.date > $1.date }
+    }
+    func remove() throws {
+        for suffix in [".jpg","-original.jpg",".json"] where FileManager.default.fileExists(atPath:path(suffix).path) {
+            try FileManager.default.removeItem(at:path(suffix))
+        }
+    }
+    func record(result:URL?, original:URL?) throws {
+        guard Self.enabled else { return }
+        var folder = Self.directory
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try folder.setResourceValues(flags)
+        try JSONEncoder().encode(self).write(to:path(".json"),options:.atomic)
+        func preview(_ file:URL?, _ name:String) throws {
+            guard let file, let src = CGImageSourceCreateWithURL(file as CFURL,nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(src,0,[
+                    kCGImageSourceCreateThumbnailFromImageAlways:true,
+                    kCGImageSourceCreateThumbnailWithTransform:true,
+                    kCGImageSourceThumbnailMaxPixelSize:1600] as CFDictionary),
+                  let bytes = UIImage(cgImage:image).jpegData(compressionQuality:0.94) else { return }
+            try bytes.write(to:path(name),options:.atomic)
+        }
+        try preview(result,".jpg")
+        try preview(original,"-original.jpg")
+    }
+}
+
+private var detailEnabled: Bool {
+    UserDefaults.standard.object(forKey:"photeryn.detail") as? Bool ?? true
+}
+
 final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label:"photeryn.capture")
@@ -92,7 +152,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var macroBlending = false
     @Published private(set) var canCancelMacro = false
     @Published private(set) var macroMegapixels = 0
-    @Published var resolution = "Auto"
+    @Published var resolution = UserDefaults.standard.string(forKey:"photeryn.resolution") ?? "Maximum" {
+        didSet { UserDefaults.standard.set(resolution,forKey:"photeryn.resolution") }
+    }
+    private var captureMode = "Photo"
     @Published private(set) var canStack = false
     @Published private(set) var lastCapture = ""
     private var requested = ""
@@ -154,6 +217,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard let job = FocusSweep(d,photo,queue,studio:studio) else {
             finish("No suitable JPEG size for a stack on this lens."); return
         }
+        captureMode = studio ? "Studio" : "Macro Stack"
         alignOutput(photo)
         sweep = job
         let megapixels = job.megapixels
@@ -276,7 +340,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             } else {
                 if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
                 photo.maxPhotoQualityPrioritization = .quality
-                if !automaticStack, photo.isAutoDeferredPhotoDeliverySupported {
+                if !automaticStack, !detailEnabled, photo.isAutoDeferredPhotoDeliverySupported {
                     photo.isAutoDeferredPhotoDeliveryEnabled = true
                 }
                 if let size = d.activeFormat.supportedMaxPhotoDimensions.max(by: { $0.width*$0.height < $1.width*$1.height }) {
@@ -290,6 +354,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             reset()
             let target = focusTarget
             locked { lens in
+                if !filming, lens.isGeometricDistortionCorrectionSupported, !lens.isGeometricDistortionCorrectionEnabled {
+                    lens.isGeometricDistortionCorrectionEnabled = true
+                }
                 if lens.isAutoFocusRangeRestrictionSupported && lens.isFocusModeSupported(.continuousAutoFocus) {
                     lens.autoFocusRangeRestriction = closeUp ? .near : .none
                 }
@@ -450,7 +517,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let angle = rotation.videoRotationAngleForHorizonLevelCapture
         if c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
     }
-    func shoot(_ format:String,_ flash:String) {
+    func shoot(_ format:String,_ flash:String, macro:Bool = false) {
         guard ready, !busy else { return }
         busy = true
         status = ""
@@ -489,7 +556,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     return
                 }
                 let settings: AVCapturePhotoSettings
-                requested = format
+                captureMode = macro ? "Macro Single" : "Photo"
+                requested = format + " / " + lens.localizedName
                 if format.contains("RAW") {
                     guard let t = rawType, photo.availableRawPhotoPixelFormatTypes.contains(t) else {
                         finish("RAW unavailable on this camera."); return
@@ -567,7 +635,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             } catch {
                 // Even if local staging fails, try importing the original bytes directly.
             }
-            submit(staged, bytes:shot.data, proxy:shot.proxy)
+            guard !shot.proxy, !requested.contains("RAW"), detailEnabled, staged != nil else {
+                submit(staged, bytes:shot.data, proxy:shot.proxy)
+                return
+            }
+            notice("Developing Detail…")
+            let original = staged
+            DispatchQueue.global(qos:.userInitiated).async { [self] in
+                let developed = autoreleasepool { try? Merge().developPhoto(shot.data) }
+                queue.async { [self] in
+                    submit(original,bytes:shot.data,companion:developed,missed:developed == nil)
+                }
+            }
         }
     }
     func fileOutput(_ output:AVCaptureFileOutput,didStartRecordingTo fileURL:URL,from connections:[AVCaptureConnection]) {
@@ -599,41 +678,80 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 retryCursor = url
                 do {
                     if ["photo","proxy"].contains(url.pathExtension) {
-                        submit(url,bytes:try Data(contentsOf:url),proxy:url.pathExtension == "proxy")
-                    } else { submit(url) }
+                        submit(url,bytes:try Data(contentsOf:url),proxy:url.pathExtension == "proxy",retry:true)
+                    } else { submit(url,retry:true) }
                 } catch { finish(error.localizedDescription) }
             }
         }
     }
-    private func submit(_ url:URL?, bytes:Data? = nil, proxy:Bool = false) {
+    private func submit(_ url:URL?, bytes:Data? = nil, proxy:Bool = false, companion:URL? = nil,
+                        missed:Bool = false, retry:Bool = false) {
         let isMovie = url?.pathExtension == "mov"
         let pixels: String
         if proxy || isMovie { pixels = "" }
         else if let bytes { pixels = CaptureStore.dimensions(CGImageSourceCreateWithData(bytes as CFData,nil)) }
         else if let url { pixels = CaptureStore.dimensions(CGImageSourceCreateWithURL(url as CFURL,nil)) }
         else { finish("Missing capture."); return }
-        let isStack = url?.pathExtension == "png"
-        let original = isStack ? url?.deletingPathExtension().appendingPathExtension("jpg") : nil
+        let stack = url?.pathExtension == "png"
+        let original = stack ? url?.deletingPathExtension().appendingPathExtension("jpg") : nil
         let keepOriginal = UserDefaults.standard.object(forKey:"photeryn.keepAnchor") as? Bool ?? true
         let source = keepOriginal ? original.flatMap { FileManager.default.fileExists(atPath:$0.path) ? $0 : nil } : nil
-        let note = isStack ? (source == nil ? "Stack / P3 PNG" : "Stack / P3 PNG + first JPEG") :
-            (isMovie ? "Video" : (bytes == nil ? "Source JPEG" : requested))
-        DispatchQueue.main.async {
-            self.lastDimensions = pixels
-            self.lastCapture = note + (proxy ? " / final size in Photos" : "")
-        }
+        let fallback = url?.pathExtension == "jpg"
+        let kind = isMovie ? "Video" : (retry ? "Recovered" : captureMode)
+        let note: String
+        if isMovie { note = "Video" }
+        else if retry { note = "Retry save" }
+        else if fallback { note = "Merge skipped · original JPEG" }
+        else if stack { note = (detailEnabled ? "Detail" : "Neutral") + " · P3 PNG" + (source == nil ? "" : " + first JPEG") }
+        else if proxy { note = requested + " · final size in Photos" }
+        else { note = requested + (companion != nil ? " + Detail PNG" : (missed ? " · original only" : "")) }
+        let entry = CaptureEntry(id:UUID(),date:Date(),mode:kind,note:note,size:pixels,version:CaptureEntry.buildLabel)
+        let ext = bytes.flatMap { CGImageSourceCreateWithData($0 as CFData,nil) }
+            .flatMap { CGImageSourceGetType($0) }.flatMap { UTType($0 as String)?.preferredFilenameExtension }
         PHPhotoLibrary.shared().performChanges({
+            func options(_ suffix:String) -> PHAssetResourceCreationOptions {
+                let value = PHAssetResourceCreationOptions()
+                value.originalFilename = entry.stem + suffix
+                return value
+            }
             if let source {
-                PHAssetCreationRequest.forAsset().addResource(with:.photo,fileURL:source,options:nil)
+                PHAssetCreationRequest.forAsset().addResource(with:.photo,fileURL:source,options:options("-Original.jpg"))
             }
             let request = PHAssetCreationRequest.forAsset()
-            if let bytes { request.addResource(with:proxy ? .photoProxy : .photo,data:bytes,options:nil) }
-            else if let url { request.addResource(with:isMovie ? .video : .photo,fileURL:url,options:nil) }
+            if let bytes {
+                let label = proxy ? nil : ext.map { options("-Original." + $0) }
+                request.addResource(with:proxy ? .photoProxy : .photo,data:bytes,options:label)
+            } else if let url {
+                request.addResource(with:isMovie ? .video : .photo,fileURL:url,options:options("." + url.pathExtension))
+            }
+            if let companion {
+                PHAssetCreationRequest.forAsset().addResource(with:.photo,fileURL:companion,options:options("-Detail.png"))
+            }
         }) { [self] ok,error in
+            defer { if let companion { try? FileManager.default.removeItem(at:companion) } }
             if ok {
+                DispatchQueue.main.async {
+                    self.lastDimensions = pixels
+                    self.lastCapture = kind + " · " + note
+                }
+                var suffix = pixels.isEmpty ? "" : " · \(pixels)"
+                do {
+                    try autoreleasepool {
+                        try entry.record(result:isMovie || proxy ? nil : (companion ?? url),
+                                         original:companion == nil ? source : url)
+                    }
+                } catch { suffix += " · History incomplete" }
                 if let url { CaptureStore.removeConfirmed(url) }
-                let suffix = pixels.isEmpty ? "" : " · \(pixels)"
-                finish(proxy ? "Saved · Photos is processing" : (url?.pathExtension == "jpg" ? "Merge skipped. Saved first frame" : (source == nil ? "Saved to Photos" : "Saved stack + original")) + suffix)
+                let message: String
+                if proxy { message = "Saved · Photos is processing" }
+                else if fallback { message = "Merge skipped. Saved first frame" }
+                else if missed { message = "Detail skipped. Saved original" }
+                else if companion != nil { message = "Saved Detail + original" }
+                else { message = source == nil ? "Saved to Photos" : "Saved stack + original" }
+                finish(message + suffix)
+            } else if companion != nil {
+                // PhotoKit batches are atomic. Retry the unmodified original alone.
+                queue.async { self.submit(url,bytes:bytes,missed:true) }
             } else if let url, url.deletingLastPathComponent().path == CaptureStore.directory.path {
                 finish(proxy ? "Proxy pending. Retry now before processing files expire." : "Save failed. Local copy available to retry.")
             } else { finish(error?.localizedDescription ?? "Could not save this capture.") }
@@ -661,16 +779,15 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
     var done: ((Result<URL,Error>)->Void)?
 
     init?(_ lens: AVCaptureDevice,_ output: AVCapturePhotoOutput,_ queue: DispatchQueue, studio:Bool) {
-        // A format can advertise several capture sizes. Never silently allocate
-        // seven full 48 MP frames because the 12 MP option is unavailable.
+        // Request the largest immediate size. The delivered photo may be smaller.
         func area(_ dim: CMVideoDimensions) -> Int { Int(dim.width) * Int(dim.height) }
         let maxSize = output.maxPhotoDimensions
         let valid = lens.activeFormat.supportedMaxPhotoDimensions.filter {
             $0.width <= maxSize.width && $0.height <= maxSize.height &&
-            area($0) > 0 && area($0) <= 16_000_000
+            SweepPlan.supportsImmediate(area($0))
         }
         guard output.availablePhotoCodecTypes.contains(.jpeg),
-              let selected = valid.min(by: { abs(area($0)-12_000_000) < abs(area($1)-12_000_000) })
+              let selected = valid.max(by: { area($0) < area($1) })
         else { return nil }
         self.studio = studio
         self.size = selected
@@ -726,14 +843,12 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
                 if lens.isWhiteBalanceModeSupported(.locked) { lens.whiteBalanceMode = .locked }
             }
             let process = ProcessInfo.processInfo
-            let constrained = process.isLowPowerModeEnabled || process.thermalState == .serious ||
-                process.physicalMemory < 6_000_000_000
+            let constrained = process.isLowPowerModeEnabled || process.thermalState == .serious
             if studio {
                 positions = Array(repeating:lens.lensPosition,count:constrained ? 3 : 4)
             } else {
                 positions = SweepPlan(center: lens.lensPosition, exposureSeconds: lens.exposureDuration.seconds,
-                                  iso: lens.iso, constrained: constrained,
-                                  framePixels: Int(size.width) * Int(size.height)).positions
+                                  iso: lens.iso, constrained: constrained).positions
             }
             advance()
         } catch { close(error) }
@@ -745,7 +860,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         let index = frames.count
         guard index < positions.count else { close(nil); return }
         progress?(index+1, positions.count, false, "Hold still · \(index+1) of \(positions.count)")
-        queue.asyncAfter(deadline:.now()+15) { [weak self] in
+        queue.asyncAfter(deadline:.now()+45) { [weak self] in
             guard let self, !self.ended, self.frames.count == index else { return }
             self.close(self.stopping ?? Problem("Capture timed out. Try again with more light."))
         }
@@ -758,7 +873,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
                             self.close(Problem("Camera interrupted. Please retry.")); return
                         }
                         let settings = AVCapturePhotoSettings(format:[AVVideoCodecKey:AVVideoCodecType.jpeg])
-                        settings.photoQualityPrioritization = .speed
+                        settings.photoQualityPrioritization = .quality
                         settings.maxPhotoDimensions = self.size
                         self.ticket = settings.uniqueID
                         self.output.capturePhoto(with:settings,delegate:self)
@@ -810,7 +925,10 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         }
         if let error {
             cleanup()
-            if cancelledByUser, let anchor = inputs.first { try? FileManager.default.removeItem(at:anchor) }
+            if let anchor = inputs.first {
+                if cancelledByUser { try? FileManager.default.removeItem(at:anchor) }
+                else { done?(.success(anchor)); return }
+            }
             done?(.failure(error)); return
         }
         guard let anchor = inputs.first else { done?(.failure(Problem("Missing focus frame."))); return }
@@ -818,7 +936,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let result = autoreleasepool {
                 Result<URL,Error> {
-                    let composite = try Merge().run(inputs, columns: 0, studio:self.studio)
+                    let composite = try Merge().run(inputs, columns:0, studio:self.studio, enhance:detailEnabled)
                     let staged = anchor.deletingPathExtension().appendingPathExtension("png")
                     try FileManager.default.moveItem(at:composite,to:staged)
                     return staged

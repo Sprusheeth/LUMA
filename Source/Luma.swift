@@ -172,6 +172,14 @@ struct Finder: View {
     @AppStorage("photeryn.grid") private var grid = false
     @AppStorage("photeryn.level") private var level = false
     @State private var lab = false
+    @State private var page = 0
+    @AppStorage("photeryn.detail") private var detail = true
+    @State private var previousDetail = true
+    private func openTools(_ index:Int) {
+        previousDetail = detail
+        page = index
+        lab = true
+    }
     @State private var delay = 0
     @State private var remaining = 0
     @State private var timer: Task<Void, Never>?
@@ -296,6 +304,8 @@ struct Finder: View {
             }
             .accessibilityLabel("Capture settings, \(captureInfo)")
             Menu {
+                Button { openTools(2) } label: { Label("Settings",systemImage:"gearshape") }
+                Button { openTools(1) } label: { Label("Merge Lab",systemImage:"square.stack.3d.up") }
                 Toggle(isOn: $grid) { Label("Grid", systemImage: "grid") }
                 Toggle(isOn: $level) { Label("Horizon level", systemImage: "level") }
                 if cam.hasRecovery { Button("Retry save") { cam.retrySave() } }
@@ -624,7 +634,7 @@ struct Finder: View {
 
     private func expose() {
         if stacking { cam.automaticMacro(studio: studio) }
-        else { cam.shoot(format,flash) }
+        else { cam.shoot(format,flash,macro:macro) }
     }
 
     private func cancelTimer() {
@@ -688,14 +698,14 @@ struct Finder: View {
         let layout = vertical ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
         return ZStack {
             layout {
-                Button { lab = true } label: {
+                Button { openTools(0) } label: {
                     VStack(spacing: 3) {
-                        Image(systemName: "square.stack.3d.up").font(.system(size: 19))
-                        Text("Merge").font(.system(size: 10, weight: .medium))
+                        Image(systemName: "photo.on.rectangle").font(.system(size: 19))
+                        Text("Gallery").font(.system(size: 10, weight: .medium))
                     }
                     .frame(width: 54, height: 54).instrument(true)
                 }
-                .accessibilityLabel("Open Merge Lab")
+                .accessibilityLabel("Gallery, Merge and Settings")
                 .disabled(cam.busy || cam.recording || remaining > 0)
                 Spacer(minLength: 80)
                 if cam.canCancelMacro || remaining > 0 {
@@ -743,7 +753,19 @@ struct Finder: View {
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .sensoryFeedback(.selection, trigger: mode)
         .sensoryFeedback(.selection, trigger: key)
-        .sheet(isPresented: $lab) { Lab() }
+        .sheet(isPresented:$lab,onDismiss:{
+            if previousDetail != detail, !cam.video, !stacking, let selected {
+                key = ""
+                adjusted.removeAll()
+                cam.configure(selected,false,false,closeUp:macro)
+            }
+        }) {
+            TabView(selection:$page) {
+                Gallery().tabItem { Label("Gallery",systemImage:"photo.on.rectangle") }.tag(0)
+                Lab().tabItem { Label("Merge",systemImage:"square.stack.3d.up") }.tag(1)
+                CameraSettings(camera:cam).tabItem { Label("Settings",systemImage:"gearshape") }.tag(2)
+            }.tint(.signal)
+        }
         .onAppear { if cam.lenses.isEmpty { cam.start() } }
         .onChange(of: cam.ready) { _, ready in
             if ready && !cam.video && !stacking && !cam.formats.contains(format) {
@@ -763,6 +785,143 @@ struct Finder: View {
                 AVCaptureDevice.authorizationStatus(for: .video) == .authorized && !cam.ready {
                 cam.start()
             }
+        }
+    }
+}
+
+private struct HistoryPreview: View {
+    let url: URL
+    let side: Int
+    @State private var photo: UIImage?
+    var body: some View {
+        Group {
+            if let photo { Image(uiImage:photo).resizable().scaledToFit() }
+            else { Image(systemName:"photo").foregroundStyle(.secondary).accessibilityLabel("Preview unavailable") }
+        }
+        .task(id:url) {
+            let file = url, length = side
+            let bitmap = await Task.detached(priority:.userInitiated) { () -> CGImage? in
+                guard let source = CGImageSourceCreateWithURL(file as CFURL,nil) else { return nil }
+                return CGImageSourceCreateThumbnailAtIndex(source,0,[
+                    kCGImageSourceCreateThumbnailFromImageAlways:true,
+                    kCGImageSourceThumbnailMaxPixelSize:length] as CFDictionary)
+            }.value
+            guard !Task.isCancelled else { return }
+            photo = bitmap.map { UIImage(cgImage:$0) }
+        }
+    }
+}
+
+private struct Review: View {
+    let item: CaptureEntry
+    @State private var original = false
+    var body: some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:16) {
+                if FileManager.default.fileExists(atPath:item.path(".jpg").path) {
+                    HistoryPreview(url:item.path(original ? "-original.jpg" : ".jpg"),side:1600)
+                        .frame(maxWidth:.infinity)
+                    if FileManager.default.fileExists(atPath:item.path("-original.jpg").path) {
+                        Picker("Compare",selection:$original) {
+                            Text("Original").tag(true)
+                            Text("Result").tag(false)
+                        }.pickerStyle(.segmented)
+                    }
+                } else { Label("View the saved file in Photos",systemImage:"photo.on.rectangle") }
+                Text(item.date.formatted()).font(.headline)
+                Text(item.note)
+                if !item.size.isEmpty { Text("Saved pixels  \(item.size)").monospacedDigit() }
+                Text("PHOTERYN " + item.version).font(.footnote)
+                Text(item.stem).font(.caption.monospaced()).textSelection(.enabled)
+                Text("Gallery shows local previews. Inspect the full files in Photos for sharpness, colour and HDR.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }.padding()
+        }.navigationTitle(item.mode)
+    }
+}
+
+private struct Gallery: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [CaptureEntry] = []
+    @State private var message = ""
+    @AppStorage("photeryn.history") private var history = true
+    var body: some View {
+        NavigationStack {
+            List {
+                if items.isEmpty {
+                    ContentUnavailableView("No captures yet",systemImage:"photo.on.rectangle",
+                        description:Text(history ? "New photos and recordings appear here after saving to Photos." : "Turn on Gallery history in Settings to record new captures."))
+                } else {
+                    Section {
+                        ForEach(items) { item in
+                            NavigationLink { Review(item:item) } label: {
+                                HStack(spacing:14) {
+                                    HistoryPreview(url:item.path(".jpg"),side:180)
+                                        .frame(width:68,height:68).background(.black,in:RoundedRectangle(cornerRadius:8))
+                                    VStack(alignment:.leading,spacing:4) {
+                                        Text(item.mode).font(.headline)
+                                        Text(item.date.formatted()).font(.caption).foregroundStyle(.secondary)
+                                        Text(item.size.isEmpty ? item.note : item.size).font(.caption.monospaced())
+                                    }
+                                }
+                            }
+                        }.onDelete { offsets in
+                            do { for i in offsets { try items[i].remove() } }
+                            catch { message = "Some previews could not be removed." }
+                            items = CaptureEntry.list()
+                        }
+                    } footer: {
+                        Text("Swipe to remove local history. Your files in Photos stay untouched.")
+                    }
+                }
+                if !message.isEmpty { Text(message) }
+            }.navigationTitle("Gallery")
+            .toolbar { Button("Done") { dismiss() } }
+            .task { items = await Task.detached { CaptureEntry.list() }.value }
+        }
+    }
+}
+
+private struct CameraSettings: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var camera: Camera
+    @AppStorage("photeryn.detail") private var detail = true
+    @AppStorage("photeryn.history") private var history = true
+    @AppStorage("photeryn.keepAnchor") private var keep = true
+    @AppStorage("photeryn.grid") private var grid = false
+    @AppStorage("photeryn.level") private var level = false
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("Photo resolution", selection:$camera.resolution) {
+                        Text("Maximum").tag("Maximum")
+                        Text("Auto by light").tag("Auto")
+                        Text("Balanced").tag("Balanced")
+                    }
+                    Toggle("Detail processing",isOn:$detail)
+                } header: { Text("Image quality") } footer: {
+                    Text("Detail lifts shadows and enhances texture. Photo and Macro Single save the original plus a 16-bit SDR PNG for JPEG or HEIF. RAW stays untouched. Turn Detail off to allow deferred delivery. Maximum requests the largest eligible size.")
+                }
+                Section {
+                    Toggle("Save first JPEG too",isOn:$keep)
+                    Toggle("Gallery history",isOn:$history)
+                    LabeledContent("Auto-save","Photos")
+                } header: { Text("Files") } footer: {
+                    Text("Stacks can keep the first exposure alongside the result. Large captures need temporary disk space. Gallery keeps local previews and capture notes until removed, even if you delete the photo in Photos.")
+                }
+                Section("Viewfinder") {
+                    Toggle("Grid",isOn:$grid)
+                    Toggle("Horizon level",isOn:$level)
+                }
+                Section {
+                    LabeledContent("App version",CaptureEntry.buildLabel).textSelection(.enabled)
+                    if let url = URL(string:UIApplication.openSettingsURLString) {
+                        Link("Camera and Photos permissions",destination:url)
+                    }
+                }
+            }.navigationTitle("Settings")
+            .toolbar { Button("Done") { dismiss() } }
         }
     }
 }
@@ -787,15 +946,15 @@ struct Lab:View {
                     Picker("Mode",selection:$stack) {
                         Text("Mosaic").tag(false); Text("Focus Stack").tag(true)
                     }.pickerStyle(.segmented)
-                    if !stack { Stepper(columns == 1 ? "1 column" : "\(columns) columns",value:$columns,in:1...9) }
+                    if !stack { Stepper(columns == 1 ? "1 column" : "\(columns) columns",value:$columns,in:1...max(2,picks.count)) }
                     Text(stack ? "Keep the camera fixed. Choose shots of the same scene with focus moving from near to far." : "Overlap each shot by 25-40%. Select left to right, starting each new row at the left. For a vertical strip use one column.")
                         .font(.callout).foregroundStyle(.secondary)
-                    PhotosPicker(selection:$picks,maxSelectionCount:9,selectionBehavior:.ordered,matching:.images,preferredItemEncoding:.current) {
+                    PhotosPicker(selection:$picks,maxSelectionCount:nil,selectionBehavior:.ordered,matching:.images,preferredItemEncoding:.current) {
                         Label(picks.isEmpty ? "Choose frames" : "\(picks.count) frames selected",systemImage:"photo.on.rectangle")
                     }
                     Button("Merge frames") { process() }
                         .disabled(picks.count < 2 || (!stack && picks.count % columns != 0))
-                } footer: { Text("Use matching dimensions and complete rows. Start with two frames. Large images need more memory.") }
+                } footer: { Text("Use matching dimensions and complete rows. Large merges need free storage and can take several minutes.") }
                 .disabled(busy)
                 if busy { ProgressView(status) }
                 else if !status.isEmpty { Text(status) }
@@ -812,10 +971,11 @@ struct Lab:View {
             .tint(.signal)
             .toolbar { Button("Done"){ dismiss() }.disabled(busy) }
             .interactiveDismissDisabled(busy)
-            .onChange(of:picks) { _,_ in clear() }
+            .onChange(of:picks) { _,items in columns = min(columns,max(2,items.count)); clear() }
             .onChange(of:columns) { _,_ in clear() }
             .onChange(of:stack) { _,_ in clear() }
         }
+        .toolbar(busy ? .hidden : .visible,for:.tabBar)
     }
     @MainActor func process() {
         clear(); busy = true
