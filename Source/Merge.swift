@@ -87,7 +87,11 @@ struct Merge {
             throw Problem("Select at least two frames and check the app resources.")
         }
         js.evaluateScript(try String(contentsOf: code,encoding: .utf8))
+        #if os(iOS)
         let inputLimit = ci.inputImageMaximumSize()
+        #else
+        let inputLimit = CGSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
+        #endif
         func open(_ url: URL) throws -> CIImage {
             guard let im = CIImage(contentsOf: url,options: [.applyOrientationProperty: true]),
                   im.extent.width >= 128, im.extent.height >= 128,
@@ -159,7 +163,11 @@ struct Merge {
             let next = images[i].transformed(by: .init(translationX: p.x,y: p.y))
             let r = next.extent
             bounds = bounds.union(r)
+            #if os(iOS)
             let limit = ci.outputImageMaximumSize()
+            #else
+            let limit = CGSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
+            #endif
             guard !bounds.isEmpty, bounds.width <= limit.width, bounds.height <= limit.height else {
                 throw Problem("This mosaic exceeds the device’s rendering dimensions.")
             }
