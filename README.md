@@ -12,6 +12,10 @@ Detail is on by default. A direct JPEG or HEIF capture saves both the untouched 
 
 ## Viewfinder
 
+On supported cameras the flashlight menu sets continuous light from 5% to the available maximum. Start low with reflective subjects. Mode and camera changes, opening the tools sheet and backgrounding turn it off. Set the light before focusing. Single-shot flash and continuous light are mutually exclusive.
+
+Macro Focus Stack starts in Auto. To define a range, tap the first detail in the preview and wait for autofocus before pressing Mark A. Repeat at the other depth with Mark B. Choose 5, 9 or 15 planes in Range or Settings. The lens steps electronically between those positions while the phone stays fixed. A longer sweep needs a stable support and a still subject. Select Auto to clear both marks.
+
 The upper capsule selects format and resolution. The sliders menu contains a grid, a motion-based horizon level, supported timer and flash controls, and Retry save when a capture is pending. The level hides at steep roll angles or with the phone facing straight up or down. Tap the preview to focus. Select a measurement in the control strip to adjust it. A timed capture can be stopped by pressing the shutter again.
 
 | Mode | Operation |

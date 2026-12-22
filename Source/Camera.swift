@@ -173,6 +173,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     // after the user cancels while the Photos prompt is still up.
     func automaticMacro(studio:Bool = false) {
         guard ready, !busy, !video else { return }
+        let a = markA, b = markB
+        guard studio || (a == nil) == (b == nil) else {
+            status = "Mark both depths or select Auto."
+            return
+        }
         let id = UUID()
         permissionRequest = id
         canCancelMacro = true
@@ -185,7 +190,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 guard auth == .authorized || auth == .limited else {
                     finish("Enable Photos access to save the stack."); return
                 }
-                queue.async { self.beginMacro(studio:studio) }
+                queue.async { self.beginMacro(studio:studio, a:a, b:b) }
             }
         }
     }
@@ -200,7 +205,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    private func beginMacro(studio:Bool) {
+    private func beginMacro(studio:Bool, a:Float?, b:Float?) {
         guard session.isRunning, !session.isInterrupted,
               photo.connection(with:.video)?.isActive == true else {
             finish("Camera interrupted. Reopen the camera and try again."); return
@@ -216,6 +221,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         guard let job = FocusSweep(d,photo,queue,studio:studio) else {
             finish("No suitable JPEG size for a stack on this lens."); return
+        }
+        if !studio, let a, let b {
+            let stored = UserDefaults.standard.integer(forKey:"photeryn.planes")
+            let count = [5,9,15].contains(stored) ? stored : 9
+            guard let bracket = SweepPlan.bracket(a,b,anchor:d.lensPosition,count:count) else {
+                finish("Reset the focus range and mark two different depths."); return
+            }
+            job.bracket = bracket
         }
         captureMode = studio ? "Studio" : "Macro Stack"
         alignOutput(photo)
@@ -244,6 +257,48 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         job.begin(session, target:focusTarget)
     }
+    @Published private(set) var torchLevel = 0
+    @Published private(set) var markA: Float?
+    @Published private(set) var markB: Float?
+    func clearMarks() {
+        markA = nil
+        markB = nil
+    }
+    func markFocus(first:Bool) {
+        guard ready, !busy, let lens = lenses.first(where: { $0.uniqueID == selected }),
+              !lens.isAdjustingFocus else { status = "Wait for focus to settle."; return }
+        let position = lens.lensPosition
+        if let other = first ? markB : markA, abs(position-other) < 0.005 {
+            status = "Tap a different depth, wait for focus, then mark again."
+            return
+        }
+        if first { markA = position } else { markB = position }
+        status = markA != nil && markB != nil ? "Focus range set." : "Tap the other depth, then mark it."
+    }
+    private func extinguish() {
+        locked { lens in
+            if lens.hasTorch, lens.isTorchModeSupported(.off) { lens.torchMode = .off }
+        }
+        DispatchQueue.main.async { self.torchLevel = 0 }
+    }
+    func light(_ percent:Int) {
+        if percent == 0 { queue.async { self.extinguish() }; return }
+        guard ready, !busy, (1...100).contains(percent) else { return }
+        queue.async { [self] in
+            guard let lens = device, lens.hasTorch, lens.isTorchAvailable, lens.isTorchModeSupported(.on),
+                  session.isRunning, !session.isInterrupted else { notice("Light unavailable on this camera."); return }
+            do {
+                try lens.lockForConfiguration()
+                defer { lens.unlockForConfiguration() }
+                try lens.setTorchModeOn(level:percent == 100 ? AVCaptureDevice.maxAvailableTorchLevel : Float(percent)/100)
+                if lens.exposureMode == .locked && lens.isExposureModeSupported(.continuousAutoExposure) {
+                    lens.exposureMode = .continuousAutoExposure
+                }
+                DispatchQueue.main.async { self.torchLevel = percent; self.status = "" }
+            } catch { notice("Light unavailable. Try a lower level.") }
+        }
+    }
+
     @Published var status = "Starting camera."
     @Published var ready = false
     @Published var busy = false
@@ -281,6 +336,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func configure(_ d:AVCaptureDevice,_ filming:Bool,_ automaticStack:Bool = false, closeUp:Bool = false, movieProfile: MovieProfile? = nil) {
         guard !busy, !recording else { return }
         ready = false
+        clearMarks()
         status = "Preparing."
         let desired = movieProfile ?? profile
         if filming && AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
@@ -288,6 +344,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             return
         }
         queue.async { [self] in
+            extinguish()
             if device?.uniqueID != d.uniqueID { focusTarget = CGPoint(x:0.5,y:0.5) }
             device = nil
             rotation = nil
@@ -583,7 +640,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                         requested += " / " + policy + " / requested \(size.width) x \(size.height)"
                         if size.width > 0, size.height > 0 { settings.maxPhotoDimensions = size }
                         let mode: AVCaptureDevice.FlashMode = flash == "On" ? .on : (flash == "Auto" ? .auto : .off)
-                        if photo.supportedFlashModes.contains(mode) { settings.flashMode = mode }
+                        if lens.torchMode != .on, photo.supportedFlashModes.contains(mode) { settings.flashMode = mode }
                     }
                 }
                 pendingPhoto = nil
@@ -770,6 +827,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
     private var cancelledByUser = false
     private var stopping: Error?
     var megapixels: Int { Int((Double(size.width) * Double(size.height) / 1e6).rounded()) }
+    var bracket: [Float]?
     private var positions: [Float] = []
     private var frames: [URL] = []
     private var pending: Result<Data,Error>?
@@ -846,6 +904,8 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
             let constrained = process.isLowPowerModeEnabled || process.thermalState == .serious
             if studio {
                 positions = Array(repeating:lens.lensPosition,count:constrained ? 3 : 4)
+            } else if let bracket {
+                positions = bracket
             } else {
                 positions = SweepPlan(center: lens.lensPosition, exposureSeconds: lens.exposureDuration.seconds,
                                   iso: lens.iso, constrained: constrained).positions

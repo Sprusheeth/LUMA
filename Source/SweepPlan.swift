@@ -16,6 +16,20 @@ struct SweepPlan {
         pixels > 0 && (pixels <= 16_000_000 || pixels > 26_000_000)
     }
 
+    // Two user-marked lens positions, in either order. Begin at the sampled
+    // plane closest to the latest autofocus reading, then cover the full span.
+    static func bracket(_ a:Float, _ b:Float, anchor:Float, count:Int) -> [Float]? {
+        guard [5,9,15].contains(count), a.isFinite, b.isFinite, anchor.isFinite,
+              (0...1).contains(a), (0...1).contains(b), abs(a-b) >= 0.005 else { return nil }
+        let lower = min(a,b), upper = max(a,b)
+        var values = (0..<count).map { lower + Float($0) / Float(count-1) * (upper-lower) }
+        values[count-1] = upper
+        let nearest = values.indices.min { abs(values[$0]-anchor) < abs(values[$1]-anchor) } ?? 0
+        let first = values.remove(at:nearest)
+        if first > (lower + upper) / 2 { values.reverse() }
+        return [first] + values
+    }
+
     init(center: Float, exposureSeconds: Double, iso: Float, constrained: Bool) {
         let count: Int
         if constrained || !exposureSeconds.isFinite || exposureSeconds <= 0 ||

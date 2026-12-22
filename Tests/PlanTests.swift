@@ -42,6 +42,17 @@ enum PlanTests {
                 checked += 1
             }
         }
+        let pairs:[(Float,Float)] = [(0,1),(0.34,0.16),(0.89,0.91)]
+        for n in [5,9,15] {
+            for (a,b) in pairs {
+                let values = SweepPlan.bracket(a,b,anchor:b,count:n)!
+                precondition(values.count == n && Set(values).count == n && values.first == b)
+                precondition(values.min() == min(a,b) && values.max() == max(a,b))
+            }
+        }
+        precondition(SweepPlan.bracket(0.04,0.041,anchor:0.04,count:9) == nil)
+        precondition(SweepPlan.bracket(.nan,1,anchor:0,count:9) == nil)
+        print("Passed manual macro bracket checks.")
         precondition(SweepPlan.supportsImmediate(8064 * 6048))
         precondition(SweepPlan.supportsImmediate(4032 * 3024))
         precondition(!SweepPlan.supportsImmediate(5712 * 4284))

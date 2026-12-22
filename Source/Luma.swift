@@ -176,6 +176,7 @@ struct Finder: View {
     @AppStorage("photeryn.detail") private var detail = true
     @State private var previousDetail = true
     private func openTools(_ index:Int) {
+        if cam.torchLevel > 0 { cam.light(0) }
         previousDetail = detail
         page = index
         lab = true
@@ -264,11 +265,41 @@ struct Finder: View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Image("BrandMark").resizable().scaledToFit().frame(width: 27, height: 27)
-                Text("PHOTERYN").font(.system(size: 13, weight: .semibold)).tracking(1.8)
-                    .foregroundStyle(Color.ivory)
+                if selected?.hasTorch != true {
+                    Text("PHOTERYN").font(.system(size: 13, weight: .semibold)).tracking(1.8)
+                        .foregroundStyle(Color.ivory)
+                }
             }
             .accessibilityElement(children: .ignore).accessibilityLabel("Photeryn")
             .shadow(color: .black, radius: 4)
+            if selected?.hasTorch == true {
+                Menu {
+                    Button("Off") { cam.light(0) }
+                    ForEach([5,15,30,50,75,100],id:\.self) { amount in
+                        Button {
+                            flash = "Off"
+                            cam.light(amount)
+                        } label: {
+                            let name = amount == 100 ? "Maximum" : "\(amount)%"
+                            if cam.torchLevel == amount { Label(name,systemImage:"checkmark") }
+                            else { Text(name) }
+                        }
+                    }
+                    if !stacking && !cam.video && !raw && !cam.manualExposure {
+                        Section("Single-shot flash") {
+                            ForEach(cam.flashes,id:\.self) { mode in
+                                Button("Flash " + mode) { cam.light(0); flash = mode }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing:3) {
+                        Image(systemName:cam.torchLevel > 0 ? "flashlight.on.fill" : "flashlight.off.fill")
+                        if cam.torchLevel > 0 { Text("\(cam.torchLevel)%").font(.caption.monospacedDigit()) }
+                    }.foregroundStyle(cam.torchLevel > 0 ? Color.signal : .white)
+                        .padding(.horizontal,6).frame(minWidth:44,minHeight:44).instrument(true)
+                }.accessibilityLabel("Continuous light, \(cam.torchLevel) percent")
+            }
             Spacer(minLength: 0)
             Menu {
                 if cam.video { movieSettings }
@@ -311,7 +342,7 @@ struct Finder: View {
                 if cam.hasRecovery { Button("Retry save") { cam.retrySave() } }
                 if stacking { Toggle("Save first JPEG too", isOn: $keepAnchor) }
                 if !cam.video {
-                    if !stacking && !raw && !cam.manualExposure {
+                    if !stacking && !raw && !cam.manualExposure && cam.torchLevel == 0 {
                         Picker("Flash", selection: $flash) {
                             ForEach(cam.flashes, id: \.self) { Text($0) }
                         }
@@ -502,6 +533,27 @@ struct Finder: View {
         }
     }
 
+    @AppStorage("photeryn.planes") private var planes = 9
+
+    private var focusRange: some View {
+        HStack(spacing:4) {
+            Button("Auto") { cam.clearMarks(); cam.status = ""; cam.automatic("Focus") }
+                .foregroundStyle(cam.markA == nil && cam.markB == nil ? Color.signal : .white)
+            Button(cam.markA == nil ? "Mark A" : "A ✓") { cam.markFocus(first:true) }
+            Button(cam.markB == nil ? "Mark B" : "B ✓") { cam.markFocus(first:false) }
+            Menu {
+                Picker("Marked range",selection:$planes) {
+                    ForEach([5,9,15],id:\.self) { count in Text("\(count) planes").tag(count) }
+                }
+                Text("Tap the first depth and wait for focus. Mark A. Repeat for B.")
+            } label: {
+                Text(cam.markA != nil && cam.markB != nil ? "\(planes) planes" : "Range ▾")
+                    .foregroundStyle(Color.signal)
+            }
+        }.font(.footnote.weight(.semibold)).buttonStyle(.bordered)
+            .controlSize(.regular).disabled(frozen)
+    }
+
     private var macroPanel: some View {
         VStack(spacing: 8) {
             if cam.busy {
@@ -525,14 +577,16 @@ struct Finder: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else {
-                Label(studio ? "Frame averaging" : "Auto focus stack", systemImage: studio ? "square.stack.3d.up" : "camera.macro")
+                if !studio { focusRange }
+                else { Label("Frame averaging",systemImage:"square.stack.3d.up")
                     .font(.subheadline.bold()).foregroundStyle(Color.signal)
-                Text(studio ? "Use a still subject. Keep the phone steady." : "Press once. Hold still until blending starts.")
+                }
+                Text(studio ? "Use a still subject. Keep the phone steady." : "Auto or tap a depth, wait, then mark A and B.")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .frame(maxWidth: .infinity)
     }
 
@@ -780,6 +834,7 @@ struct Finder: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { cancelTimer() }
+            if phase == .background { cam.light(0) }
             if phase == .background && cam.canCancelMacro { cam.cancelMacro() }
             if phase == .active && cam.lenses.isEmpty && cam.status.contains("Settings") &&
                 AVCaptureDevice.authorizationStatus(for: .video) == .authorized && !cam.ready {
@@ -887,6 +942,7 @@ private struct CameraSettings: View {
     @ObservedObject var camera: Camera
     @AppStorage("photeryn.detail") private var detail = true
     @AppStorage("photeryn.history") private var history = true
+    @AppStorage("photeryn.planes") private var planes = 9
     @AppStorage("photeryn.keepAnchor") private var keep = true
     @AppStorage("photeryn.grid") private var grid = false
     @AppStorage("photeryn.level") private var level = false
@@ -904,9 +960,16 @@ private struct CameraSettings: View {
                     Text("Detail lifts shadows and enhances texture. Photo and Macro Single save the original plus a 16-bit SDR PNG for JPEG or HEIF. RAW stays untouched. Turn Detail off to allow deferred delivery. Maximum requests the largest eligible size.")
                 }
                 Section {
+                    Picker("Marked focus range",selection:$planes) {
+                        ForEach([5,9,15],id:\.self) { count in Text("\(count) planes").tag(count) }
+                    }
+                } header: { Text("Macro Focus Stack") } footer: {
+                    Text("Tap a detail in the preview, let focus settle and tap Mark A. Repeat at a different depth for Mark B. Auto chooses its own range and frame count. For steady illumination choose a light level before focusing.")
+                }
+                Section {
                     Toggle("Save first JPEG too",isOn:$keep)
                     Toggle("Gallery history",isOn:$history)
-                    LabeledContent("Auto-save","Photos")
+                    LabeledContent("Auto-save",value:"Photos")
                 } header: { Text("Files") } footer: {
                     Text("Stacks can keep the first exposure alongside the result. Large captures need temporary disk space. Gallery keeps local previews and capture notes until removed, even if you delete the photo in Photos.")
                 }
@@ -915,7 +978,7 @@ private struct CameraSettings: View {
                     Toggle("Horizon level",isOn:$level)
                 }
                 Section {
-                    LabeledContent("App version",CaptureEntry.buildLabel).textSelection(.enabled)
+                    LabeledContent("App version",value:CaptureEntry.buildLabel).textSelection(.enabled)
                     if let url = URL(string:UIApplication.openSettingsURLString) {
                         Link("Camera and Photos permissions",destination:url)
                     }
