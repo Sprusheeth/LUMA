@@ -145,10 +145,12 @@ struct Merge {
     }
 
     // Score bytes are gamma-encoded contrast. A small floor lets flat regions
-    // average across frames, and the fourth power favors genuinely sharp edges.
+    // average across frames, and a steeper response keeps many slightly soft planes from drowning
+    // out one crisp plane. Studio ignores this table.
     private static let weights: [Float] = (0...255).map { score in
         let d = Float(max(8, score)) / 64
-        return d * d * d * d
+        let fourth = d * d * d * d
+        return fourth * fourth * fourth
     }
     // Compare low-frequency colour to the first, in-focus reference. Fine
     // texture can change with focus. A large local shift in mean colour is

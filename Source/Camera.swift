@@ -3,6 +3,37 @@ import Photos
 import SwiftUI
 import ImageIO
 
+struct MovieProfile: Hashable {
+    let width: Int32
+    let fps: Int32
+    let hdr: Bool
+    var name: String {
+        let size = width == 3840 ? "4K" : width == 1920 ? "1080p" : "720p"
+        return "\(size) \(fps) " + (hdr ? "HLG" : "SDR")
+    }
+    static func choices(_ d: AVCaptureDevice) -> [MovieProfile:AVCaptureDevice.Format] {
+        var result: [MovieProfile:AVCaptureDevice.Format] = [:]
+        for format in d.formats {
+            let desc = format.formatDescription
+            let dim = CMVideoFormatDescriptionGetDimensions(desc)
+            guard dim.width * 9 == dim.height * 16, [3840,1920,1280].contains(dim.width),
+                  !format.isVideoBinned else { continue }
+            let type = CMFormatDescriptionGetMediaSubType(desc)
+            let hdr = type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            guard hdr || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else { continue }
+            guard format.supportedColorSpaces.contains(hdr ? .HLG_BT2020 : .sRGB) else { continue }
+            for fps: Int32 in [24,25,30,50,60] {
+                guard format.videoSupportedFrameRateRanges.contains(where: {
+                    $0.minFrameRate <= Double(fps) && Double(fps) <= $0.maxFrameRate
+                }) else { continue }
+                let key = MovieProfile(width:dim.width, fps:fps, hdr:hdr)
+                if result[key] == nil { result[key] = format }
+            }
+        }
+        return result
+    }
+}
+
 // Stage the exact bytes until PhotoKit confirms ingestion. Keep pending captures
 // private and out of iCloud device backups. A macro's JPEG and PNG share a stem.
 private enum CaptureStore {
@@ -61,7 +92,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var macroBlending = false
     @Published private(set) var canCancelMacro = false
     @Published private(set) var macroMegapixels = 0
-    @Published var useMax = true
+    @Published var resolution = "Auto"
+    @Published private(set) var canStack = false
+    @Published private(set) var lastCapture = ""
+    private var requested = ""
+    private var focusTarget = CGPoint(x:0.5,y:0.5)
     @Published private(set) var manualExposure = false
     @Published private(set) var lastDimensions = ""
     @Published private(set) var hasRecovery = false
@@ -143,7 +178,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 self.submit(url)
             }
         }
-        job.begin(session)
+        job.begin(session, target:focusTarget)
     }
     @Published var status = "Starting camera."
     @Published var ready = false
@@ -157,6 +192,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var values: [String:Double] = [:]
     @Published var maximum = ""
     @Published var video = false
+    @Published private(set) var profiles: [MovieProfile] = []
+    @Published private(set) var profile: MovieProfile?
+    @Published private(set) var codecs: [String] = []
+    @Published var codec = "Auto"
 
     func notice(_ s:String) { DispatchQueue.main.async { self.status = s } }
     func start() {
@@ -175,21 +214,24 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         }
     }
-    func configure(_ d:AVCaptureDevice,_ filming:Bool,_ automaticStack:Bool = false) {
+    func configure(_ d:AVCaptureDevice,_ filming:Bool,_ automaticStack:Bool = false, closeUp:Bool = false, movieProfile: MovieProfile? = nil) {
         guard !busy, !recording else { return }
         ready = false
         status = "Preparing."
+        let desired = movieProfile ?? profile
         if filming && AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for:.audio) { _ in DispatchQueue.main.async { self.configure(d,true,automaticStack) } }
             return
         }
         queue.async { [self] in
+            if device?.uniqueID != d.uniqueID { focusTarget = CGPoint(x:0.5,y:0.5) }
             device = nil
             rotation = nil
             session.beginConfiguration()
             if photo.isAutoDeferredPhotoDeliveryEnabled { photo.isAutoDeferredPhotoDeliveryEnabled = false }
             session.outputs.forEach { session.removeOutput($0) }
             session.inputs.forEach { session.removeInput($0) }
+            session.automaticallyConfiguresCaptureDeviceForWideColor = !filming
             session.sessionPreset = .high
             let output: AVCaptureOutput = filming ? movie : photo
             guard let input = try? AVCaptureDeviceInput(device:d),session.canAddInput(input) else {
@@ -200,8 +242,37 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                let mic = AVCaptureDevice.default(for:.audio),let audio = try? AVCaptureDeviceInput(device:mic),session.canAddInput(audio) { session.addInput(audio) }
             guard session.canAddOutput(output) else { session.commitConfiguration(); notice("Mode unavailable."); return }
             session.addOutput(output)
+            let available = filming ? MovieProfile.choices(d) : [:]
+            let options = available.keys.sorted { a,b in
+                if a.width != b.width { return a.width > b.width }
+                if a.fps != b.fps { return a.fps < b.fps }
+                return !a.hdr && b.hdr
+            }
+            var active: MovieProfile?
             if filming {
-                if session.canSetSessionPreset(.hd4K3840x2160) { session.sessionPreset = .hd4K3840x2160 }
+                let choice = desired.flatMap { available[$0] == nil ? nil : $0 }
+                    ?? options.first(where: { !$0.hdr && $0.fps == 30 })
+                if let choice, let format = available[choice] {
+                    do {
+                        try d.lockForConfiguration()
+                        defer { d.unlockForConfiguration() }
+                        d.activeFormat = format
+                        d.activeColorSpace = choice.hdr ? .HLG_BT2020 : .sRGB
+                        if #available(iOS 18.0,*), d.isAutoVideoFrameRateEnabled {
+                            d.isAutoVideoFrameRateEnabled = false
+                        }
+                        let tick = CMTime(value:1,timescale:choice.fps)
+                        d.activeVideoMinFrameDuration = tick
+                        d.activeVideoMaxFrameDuration = tick
+                        active = choice
+                    } catch {
+                        session.commitConfiguration()
+                        notice("Video configuration unavailable.")
+                        return
+                    }
+                } else if session.canSetSessionPreset(.hd4K3840x2160) {
+                    session.sessionPreset = .hd4K3840x2160
+                }
             } else {
                 if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
                 photo.maxPhotoQualityPrioritization = .quality
@@ -217,8 +288,27 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if !session.isRunning { session.startRunning() }
             device = d
             reset()
+            let target = focusTarget
+            locked { lens in
+                if lens.isAutoFocusRangeRestrictionSupported && lens.isFocusModeSupported(.continuousAutoFocus) {
+                    lens.autoFocusRangeRestriction = closeUp ? .near : .none
+                }
+                if lens.isFocusPointOfInterestSupported && lens.isFocusModeSupported(.continuousAutoFocus) {
+                    lens.focusPointOfInterest = target
+                    lens.focusMode = .continuousAutoFocus
+                }
+            }
+            let sweepOK = !filming && d.isLockingFocusWithCustomLensPositionSupported &&
+                d.isFocusModeSupported(.locked) && d.isFocusModeSupported(.continuousAutoFocus) &&
+                FocusSweep(d,photo,queue,studio:false) != nil
             var types = ["JPEG"], lights = ["Off"]
-            var label = session.sessionPreset == .hd4K3840x2160 ? "4K" : "HD"
+            var label = active?.name ?? "Auto"
+            var encoders = ["Auto"]
+            if filming, let connection = movie.connection(with:.video),
+               movie.supportedOutputSettingsKeys(for:connection).contains(AVVideoCodecKey) {
+                if movie.availableVideoCodecTypes.contains(.hevc) { encoders.append("HEVC") }
+                if active?.hdr != true && movie.availableVideoCodecTypes.contains(.h264) { encoders.append("H.264") }
+            }
             if !filming {
                 if photo.availablePhotoCodecTypes.contains(.hevc) { types.append("HEIF") }
                 if photo.isAppleProRAWSupported { photo.isAppleProRAWEnabled = true }
@@ -235,14 +325,24 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if d.isFocusModeSupported(.locked) && d.isLockingFocusWithCustomLensPositionSupported { limits["Focus"] = 0...1 }
             if d.isExposureModeSupported(.custom) {
                 limits["ISO"] = Double(d.activeFormat.minISO)...Double(d.activeFormat.maxISO)
-                limits["Time"] = log2(d.activeFormat.minExposureDuration.seconds)...log2(d.activeFormat.maxExposureDuration.seconds)
+                let minimum = d.activeFormat.minExposureDuration.seconds
+                let maximum = min(d.activeFormat.maxExposureDuration.seconds, active.map { 1/Double($0.fps) } ?? .infinity)
+                if maximum > minimum && minimum > 0 { limits["Time"] = log2(minimum)...log2(maximum) }
             }
             if d.isLockingWhiteBalanceWithCustomDeviceGainsSupported && d.isWhiteBalanceModeSupported(.locked) { limits["WB"] = 2500...9000 }
             let defaults = ["Zoom":1.0,"EV":0,"Focus":Double(d.lensPosition),"ISO":Double(d.iso),"Time":log2(max(0.000001,d.exposureDuration.seconds)),"WB":5000]
             DispatchQueue.main.async { [self] in
                 manualExposure = false
+                if filming {
+                    profiles = options
+                    profile = active
+                    codecs = encoders
+                    if !encoders.contains(codec) { codec = "Auto" }
+                }
+                canStack = sweepOK
                 formats = types; flashes = lights; maximum = label; ranges = limits; values = defaults
-                selected = d.uniqueID; video = filming; ready = true; status = ""
+                selected = d.uniqueID; video = filming; ready = true
+                status = filming && desired != nil && desired != active ? "Lens changed. Check video format." : ""
             }
         }
     }
@@ -263,9 +363,35 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func tap(_ point:CGPoint) {
         guard ready, !busy else { return }
         queue.async { self.locked { d in
+            self.focusTarget = point
             if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }
             if d.exposureMode != .custom && d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.autoExpose) { d.exposurePointOfInterest = point; d.exposureMode = .autoExpose }
         }}
+    }
+    func automatic(_ key:String) {
+        guard ready, !busy else { return }
+        let all = key == "All"
+        let exposure = all || ["Time","ISO","EV"].contains(key)
+        if exposure { manualExposure = false; values["EV"] = 0 }
+        if all { values["Zoom"] = 1 }
+        queue.async { [self] in
+            locked { d in
+                if exposure && d.isExposureModeSupported(.continuousAutoExposure) {
+                    if d.isExposurePointOfInterestSupported { d.exposurePointOfInterest = CGPoint(x:0.5,y:0.5) }
+                    d.exposureMode = .continuousAutoExposure
+                    d.setExposureTargetBias(0,completionHandler:nil)
+                }
+                if (all || key == "Focus") && d.isFocusModeSupported(.continuousAutoFocus) {
+                    self.focusTarget = CGPoint(x:0.5,y:0.5)
+                    if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = self.focusTarget }
+                    d.focusMode = .continuousAutoFocus
+                }
+                if (all || key == "WB") && d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    d.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+                if all { d.videoZoomFactor = 1 }
+            }
+        }
     }
     func adjust(_ key:String,_ v:Double) {
         guard ready, !busy, let limit = ranges[key], limit.contains(v) else { return }
@@ -332,7 +458,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             queue.async { self.movie.stopRecording() }
             return
         }
-        let filming = video, high = useMax, manual = manualExposure
+        let filming = video, policy = resolution, manual = manualExposure
+        let encoder = codec, hdr = profile?.hdr == true
         // Ask before capture. Deferred intermediates can expire while a prompt is open.
         PHPhotoLibrary.requestAuthorization(for:.addOnly) { [self] state in
             guard state == .authorized || state == .limited else {
@@ -346,11 +473,23 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 }
                 alignOutput(output)
                 if filming {
+                    if let connection = movie.connection(with:.video),
+                       movie.supportedOutputSettingsKeys(for:connection).contains(AVVideoCodecKey) {
+                        let type: AVVideoCodecType = encoder == "H.264" ? .h264 : .hevc
+                        if movie.availableVideoCodecTypes.contains(type) {
+                            movie.setOutputSettings([AVVideoCodecKey:type],for:connection)
+                        } else if encoder != "Auto" || hdr {
+                            finish("Codec unavailable. Choose another video format."); return
+                        } else {
+                            movie.setOutputSettings([:],for:connection)
+                        }
+                    }
                     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".mov")
                     movie.startRecording(to:url,recordingDelegate:self)
                     return
                 }
                 let settings: AVCapturePhotoSettings
+                requested = format
                 if format.contains("RAW") {
                     guard let t = rawType, photo.availableRawPhotoPixelFormatTypes.contains(t) else {
                         finish("RAW unavailable on this camera."); return
@@ -364,12 +503,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     }
                     settings = AVCapturePhotoSettings(format:[AVVideoCodecKey:codec])
                     if manual || lens.exposureMode == .custom {
+                        requested += " / manual exposure"
                         // Processed quality modes can change a photographer's ISO and time.
                         // Keep the default smallest supported dimensions and flash off.
                         settings.photoQualityPrioritization = .speed
                     } else {
                         settings.photoQualityPrioritization = .quality
+                        let high = policy == "Maximum" || (policy == "Auto" &&
+                            CapturePolicy.preferDetail(seconds:lens.exposureDuration.seconds, iso:lens.iso, flash:flash))
                         let size = dimensions(for:lens,maxDetail:high)
+                        requested += " / " + policy + " / requested \(size.width) x \(size.height)"
                         if size.width > 0, size.height > 0 { settings.maxPhotoDimensions = size }
                         let mode: AVCaptureDevice.FlashMode = flash == "On" ? .on : (flash == "Auto" ? .auto : .off)
                         if photo.supportedFlashModes.contains(mode) { settings.flashMode = mode }
@@ -469,8 +612,20 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         else if let bytes { pixels = CaptureStore.dimensions(CGImageSourceCreateWithData(bytes as CFData,nil)) }
         else if let url { pixels = CaptureStore.dimensions(CGImageSourceCreateWithURL(url as CFURL,nil)) }
         else { finish("Missing capture."); return }
-        DispatchQueue.main.async { self.lastDimensions = pixels }
+        let isStack = url?.pathExtension == "png"
+        let original = isStack ? url?.deletingPathExtension().appendingPathExtension("jpg") : nil
+        let keepOriginal = UserDefaults.standard.object(forKey:"photeryn.keepAnchor") as? Bool ?? true
+        let source = keepOriginal ? original.flatMap { FileManager.default.fileExists(atPath:$0.path) ? $0 : nil } : nil
+        let note = isStack ? (source == nil ? "Stack / P3 PNG" : "Stack / P3 PNG + first JPEG") :
+            (isMovie ? "Video" : (bytes == nil ? "Source JPEG" : requested))
+        DispatchQueue.main.async {
+            self.lastDimensions = pixels
+            self.lastCapture = note + (proxy ? " / final size in Photos" : "")
+        }
         PHPhotoLibrary.shared().performChanges({
+            if let source {
+                PHAssetCreationRequest.forAsset().addResource(with:.photo,fileURL:source,options:nil)
+            }
             let request = PHAssetCreationRequest.forAsset()
             if let bytes { request.addResource(with:proxy ? .photoProxy : .photo,data:bytes,options:nil) }
             else if let url { request.addResource(with:isMovie ? .video : .photo,fileURL:url,options:nil) }
@@ -478,7 +633,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if ok {
                 if let url { CaptureStore.removeConfirmed(url) }
                 let suffix = pixels.isEmpty ? "" : " · \(pixels)"
-                finish(proxy ? "Saved · Photos is processing" : "Saved to Photos" + suffix)
+                finish(proxy ? "Saved · Photos is processing" : (url?.pathExtension == "jpg" ? "Merge skipped. Saved first frame" : (source == nil ? "Saved to Photos" : "Saved stack + original")) + suffix)
             } else if let url, url.deletingLastPathComponent().path == CaptureStore.directory.path {
                 finish(proxy ? "Proxy pending. Retry now before processing files expire." : "Save failed. Local copy available to retry.")
             } else { finish(error?.localizedDescription ?? "Could not save this capture.") }
@@ -529,7 +684,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         defer { lens.unlockForConfiguration() }
         body()
     }
-    func begin(_ session: AVCaptureSession) {
+    func begin(_ session: AVCaptureSession, target:CGPoint) {
         observer = NotificationCenter.default.addObserver(forName: AVCaptureSession.wasInterruptedNotification,
                                                            object: session, queue: nil) { [weak self] _ in
             self?.queue.async { [weak self] in
@@ -538,7 +693,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         }
         do {
             try configure {
-                if lens.isFocusPointOfInterestSupported { lens.focusPointOfInterest = CGPoint(x:0.5,y:0.5) }
+                if lens.isFocusPointOfInterestSupported { lens.focusPointOfInterest = target }
                 lens.focusMode = .continuousAutoFocus
             }
             queue.asyncAfter(deadline:.now()+0.8) { [weak self] in self?.settle(15) }
@@ -670,7 +825,11 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
                 }
             }
             cleanup()
-            queue.async { [self] in done?(result) }
+            queue.async { [self] in
+                if case .failure = result, FileManager.default.fileExists(atPath:anchor.path) {
+                    done?(.success(anchor))
+                } else { done?(result) }
+            }
         }
     }
 }

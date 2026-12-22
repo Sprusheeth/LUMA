@@ -160,12 +160,14 @@ struct Finder: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var macro = false
     @State private var studio = false
-    private var stacking: Bool { macro || studio }
+    @State private var stack = false
+    private var stacking: Bool { (macro && stack) || studio }
+    @AppStorage("photeryn.keepAnchor") private var keepAnchor = true
     @State private var key = ""
     @State private var adjusted = Set<String>()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var selection
-    @State private var format = "JPEG"
+    @State private var format = "HEIF"
     @State private var flash = "Off"
     @AppStorage("photeryn.grid") private var grid = false
     @AppStorage("photeryn.level") private var level = false
@@ -194,8 +196,9 @@ struct Finder: View {
         flash = "Off"
         key = ""
         adjusted.removeAll()
-        if autoMacro || studio || video { delay = 0 }
-        cam.configure(device, video, autoMacro || studio)
+        stack = false
+        if video { delay = 0 }
+        cam.configure(device, video, studio, closeUp: autoMacro)
     }
 
     private func label(_ device: AVCaptureDevice) -> String {
@@ -216,10 +219,37 @@ struct Finder: View {
     private var animation: Animation? { reduceMotion ? nil : .snappy(duration: 0.24) }
     private var captureInfo: String {
         if studio { return "AVG  ·  PNG" }
-        if macro { return "STACK  ·  PNG" }
+        if macro && stack { return "STACK  ·  PNG" }
         if cam.video { return cam.maximum }
         if raw { return format }
-        return "\(format)  ·  \(cam.manualExposure ? "M" : (cam.useMax ? "MAX" : "AUTO"))"
+        return "\(format)  ·  \(cam.manualExposure ? "M" : (cam.resolution == "Maximum" ? "MAX" : cam.resolution.uppercased()))"
+    }
+
+    @ViewBuilder private var movieSettings: some View {
+        ForEach([false,true],id: \.self) { hdr in
+            let available = cam.profiles.filter { $0.hdr == hdr }
+            if !available.isEmpty {
+                Menu(hdr ? "HDR / HLG 10-bit" : "SDR") {
+                    ForEach(available, id: \.self) { profile in
+                        Button {
+                            guard let selected, !frozen, profile != cam.profile else { return }
+                            key = ""
+                            adjusted.removeAll()
+                            cam.configure(selected,true,movieProfile:profile)
+                        } label: {
+                            if cam.profile == profile { Label(profile.name, systemImage:"checkmark") }
+                            else { Text(profile.name) }
+                        }
+                    }
+                }
+            }
+        }
+        Picker("Codec", selection:$cam.codec) {
+            ForEach(cam.codecs,id: \.self) { name in
+                Text(name).tag(name)
+            }
+        }
+        Text("Changing video format resets manual controls.")
     }
 
     private var bar: some View {
@@ -233,23 +263,28 @@ struct Finder: View {
             .shadow(color: .black, radius: 4)
             Spacer(minLength: 0)
             Menu {
+                if cam.video { movieSettings }
                 if !stacking && !cam.video {
                     Picker("Format", selection: $format) {
                         ForEach(cam.formats, id: \.self) { Text($0) }
                     }
                     if !raw && !cam.manualExposure {
-                        Picker("Photo resolution", selection: $cam.useMax) {
-                            Text("Auto").tag(false)
-                            Text("Maximum · up to \(cam.maximum)").tag(true)
+                        Picker("Photo resolution", selection: $cam.resolution) {
+                            Text("Auto by light").tag("Auto")
+                            Text("Balanced").tag("Balanced")
+                            Text("Maximum · up to \(cam.maximum)").tag("Maximum")
                         }
                     } else {
                         Text(raw ? "RAW dimensions depend on this lens." : "Manual exposure prioritizes shutter speed and ISO.")
                     }
                 }
-                if !cam.lastDimensions.isEmpty {
-                    Section("Last capture") { Text(cam.lastDimensions) }
+                if !cam.lastCapture.isEmpty {
+                    Section("Last capture") {
+                        Text(cam.lastCapture)
+                        if !cam.lastDimensions.isEmpty { Text(cam.lastDimensions) }
+                    }
                 }
-                if macro { Text("Automatic focus stack · Ultra Wide") }
+                if macro && stack { Text("Automatic focus stack · Ultra Wide") }
                 if studio { Text("Frame averaging · Main") }
                 if cam.video { Text("Video · \(cam.maximum)") }
             } label: {
@@ -264,8 +299,9 @@ struct Finder: View {
                 Toggle(isOn: $grid) { Label("Grid", systemImage: "grid") }
                 Toggle(isOn: $level) { Label("Horizon level", systemImage: "level") }
                 if cam.hasRecovery { Button("Retry save") { cam.retrySave() } }
-                if !stacking && !cam.video {
-                    if !raw && !cam.manualExposure {
+                if stacking { Toggle("Save first JPEG too", isOn: $keepAnchor) }
+                if !cam.video {
+                    if !stacking && !raw && !cam.manualExposure {
                         Picker("Flash", selection: $flash) {
                             ForEach(cam.flashes, id: \.self) { Text($0) }
                         }
@@ -274,7 +310,7 @@ struct Finder: View {
                         ForEach([0, 3, 10], id: \.self) { Text($0 == 0 ? "Off" : "\($0) s") }
                     }
                 }
-                if !stacking { Button("Reset camera controls", action: resetControls) }
+                if !stacking { Button("Full Auto", action: resetControls) }
             } label: {
                 Image(systemName: cam.hasRecovery ? "exclamationmark.icloud" : "slider.horizontal.3").font(.system(size: 17, weight: .medium))
                     .foregroundStyle(delay > 0 || (flash != "Off" && !raw && !cam.manualExposure) ? Color.signal : .white)
@@ -289,7 +325,19 @@ struct Finder: View {
     }
 
     private func resetControls() {
-        if let selected { change(selected, video: cam.video) }
+        cam.automatic("All")
+        adjusted.removeAll()
+        key = ""
+        flash = "Off"
+    }
+
+    private func releaseControl(_ setting:String) {
+        if setting == "Zoom" {
+            cam.adjust("Zoom",1)
+        } else { cam.automatic(setting) }
+        if ["Time","ISO","EV"].contains(setting) { adjusted.subtract(["Time","ISO","EV"]) }
+        else { adjusted.remove(setting) }
+        key = ""
     }
 
     private var optics: some View {
@@ -344,9 +392,9 @@ struct Finder: View {
                         }
                         .frame(height: 44).contentShape(Rectangle())
                 }
-                .accessibilityLabel(item == "Macro" ? "Automatic macro" : item)
+                .accessibilityLabel(item == "Macro" ? "Macro" : item)
                 .accessibilityAddTraits(active ? .isSelected : [])
-                .disabled((item == "Macro" && ultra == nil) || (item == "Studio" && mainLens == nil) || frozen)
+                .disabled((item == "Macro" && ultra?.isFocusModeSupported(.continuousAutoFocus) != true) || (item == "Studio" && mainLens == nil) || frozen)
             }
         }
         .padding(.horizontal, 4).instrument()
@@ -426,9 +474,9 @@ struct Finder: View {
             let setting = key
             let current = min(range.upperBound, max(range.lowerBound, cam.values[setting] ?? range.lowerBound))
             HStack(spacing: 6) {
-                Button("Auto", action: resetControls)
+                Button(setting == "Zoom" ? "1x" : (["ISO","Time"].contains(setting) ? "Auto AE" : "Auto")) { releaseControl(setting) }
                     .font(.caption.bold()).frame(minWidth: 44, minHeight: 44)
-                    .accessibilityLabel("Reset all controls").disabled(frozen)
+                    .accessibilityLabel(["ISO","Time"].contains(setting) ? "Auto exposure" : "Reset " + name(setting)).disabled(frozen)
                 Slider(value: Binding(get: { current }, set: { adjust(setting, to: $0) }), in: range)
                     .accessibilityLabel(name(setting))
                     .accessibilityValue(value(current, for: setting))
@@ -507,7 +555,7 @@ struct Finder: View {
         let ratio: CGFloat = cam.video ? 16.0/9.0 : 4.0/3.0
         return ZStack {
             Preview(camera: cam, device: cam.ready ? selected : nil, onFocus: focus)
-                .allowsHitTesting(!frozen && !stacking)
+                .allowsHitTesting(!frozen)
                 .accessibilityLabel("Camera preview")
                 .overlay {
                     CompositionGuides(grid: grid, macro: macro)
@@ -536,11 +584,12 @@ struct Finder: View {
                 .background(.black.opacity(0.65), in: Capsule())
                 .padding(.top, 10).frame(maxHeight: .infinity, alignment: .top)
             }
-            if !stacking && cam.ready && remaining == 0 && (cam.status.isEmpty || !cam.hasRecovery) {
+            if (!stacking || macro) && cam.ready && !cam.busy && remaining == 0 && (cam.status.isEmpty || !cam.hasRecovery) {
                 VStack {
                     Spacer(minLength: 0)
                     if key.isEmpty {
-                        if selected?.position == .back { optics }
+                        if macro { macroChoice }
+                        else if selected?.position == .back { optics }
                     } else {
                         adjustment.frame(maxWidth: 400).transition(.opacity)
                     }
@@ -548,6 +597,34 @@ struct Finder: View {
                 .padding(.horizontal, 12).padding(.bottom, 10)
             }
         }.clipped()
+    }
+
+    private var macroChoice: some View {
+        HStack(spacing: 2) {
+            ForEach([false,true],id: \.self) { useStack in
+                Button {
+                    guard useStack != stack, let ultra else { return }
+                    stack = useStack
+                    flash = "Off"
+                    adjusted.removeAll()
+                    cam.configure(ultra,false,useStack,closeUp:true)
+                } label: {
+                    Text(useStack ? "Focus Stack" : "Single")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(stack == useStack ? Color.black : Color.white)
+                        .padding(.horizontal,16).frame(height:36)
+                        .background(stack == useStack ? Color.signal : Color.clear,in:Capsule())
+                        .frame(height:44).contentShape(Capsule())
+                }
+                .disabled(frozen || (useStack && !cam.canStack))
+                .accessibilityAddTraits(stack == useStack ? .isSelected : [])
+            }
+        }.padding(.horizontal,4).instrument()
+    }
+
+    private func expose() {
+        if stacking { cam.automaticMacro(studio: studio) }
+        else { cam.shoot(format,flash) }
     }
 
     private func cancelTimer() {
@@ -560,8 +637,7 @@ struct Finder: View {
         if cam.canCancelMacro { cam.cancelMacro(); return }
         if remaining > 0 { cancelTimer(); return }
         guard cam.ready && !cam.busy else { return }
-        if stacking { cam.automaticMacro(studio: studio); return }
-        guard !cam.video && delay > 0 else { cam.shoot(format, flash); return }
+        guard !cam.video && delay > 0 else { expose(); return }
         remaining = delay
         timer = Task { @MainActor in
             while remaining > 0 {
@@ -571,7 +647,7 @@ struct Finder: View {
                 remaining -= 1
             }
             guard scenePhase == .active else { return }
-            cam.shoot(format, flash)
+            expose()
             timer = nil
         }
     }
@@ -582,7 +658,7 @@ struct Finder: View {
         if cam.recording { return "Stop recording" }
         if cam.video { return "Start recording" }
         if studio { return "Capture averaged studio photo" }
-        return macro ? "Capture automatic focus stack" : "Take photo"
+        return stack ? "Capture automatic focus stack" : (macro ? "Take single macro photo" : "Take photo")
     }
 
     private var shutter: some View {
@@ -624,7 +700,7 @@ struct Finder: View {
                 Spacer(minLength: 80)
                 if cam.canCancelMacro || remaining > 0 {
                     Button("Cancel", action: trigger).font(.caption.bold()).frame(width: 54, height: 54)
-                } else if !stacking, let opposite {
+                } else if !stacking && !macro, let opposite {
                     Button { change(opposite, video: cam.video) } label: {
                         Image(systemName: "arrow.triangle.2.circlepath.camera")
                             .font(.system(size: 22)).frame(width: 54, height: 54).instrument(true)

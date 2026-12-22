@@ -3,6 +3,15 @@ import Foundation
 @main
 enum PlanTests {
     static func main() {
+        for (time, iso, flash, expected) in [
+            (1.0/120, Float(250), "Off", true), (1.0/119, 100, "Off", false),
+            (1.0/240, 251, "Off", false), (1.0/240, 80, "On", false),
+            (1.0/240, 80, "Auto", false), (Double.nan, 80, "Off", false),
+            (1.0/240, Float.infinity, "Off", false), (0, 0, "Off", false)
+        ] {
+            precondition(CapturePolicy.preferDetail(seconds:time,iso:iso,flash:flash) == expected)
+        }
+        print("Passed 8 automatic resolution checks.")
         let cases: [(Double, Float, Bool, Int)] = [
             (1.0/200, 120, false, 7),
             (1.0/120, 250, false, 7),

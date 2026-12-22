@@ -129,6 +129,12 @@ enum MergeTests {
             print("Left patch \(left), soft \(low), stacked \(actual), sharp \(high)")
             precondition(high > low + 4 && actual > low + 0.45 * (high - low), "Missing detail")
         }
+        // A repeated out-of-focus region should not overwhelm the single sharp plane.
+        let repeated = try engine.fuse([a] + Array(repeating:b,count:6))
+        let baseEnergy = try energy(a,left:true)
+        let repeatedEnergy = try energy(repeated,left:true)
+        print("Detail retained with six softer competitors", repeatedEnergy/baseEnergy)
+        precondition(repeatedEnergy > 0.9 * baseEnergy)
         let header = try Data(contentsOf: output).prefix(25)
         precondition(header.count == 25 && header[24] == 16, "Expected a 16-bit PNG IHDR")
         let fused = try engine.fuse([withPatch(a, green: true), withPatch(b, green: false)])

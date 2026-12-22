@@ -27,30 +27,39 @@ extension Merge {
         for image in images.dropFirst() {
             try Task.checkCancellation()
             let transform = try autoreleasepool { () throws -> CGAffineTransform? in
-                var dx = 0.0, dy = 0.0, zoom = 1.0
+                var dx = 0.0, dy = 0.0, zoom = 1.0, roll = 0.0
                 for (index, size) in dimensions.enumerated() {
                     let (w, h) = size
                     let pixels = try plane(image, w, h)
-                    let estimate: [Double] = index == 0 ? [] : [dx * Double(w), dy * Double(h), zoom]
+                    let estimate: [Double] = index == 0 ? [] : [dx * Double(w), dy * Double(h), zoom, roll]
                     let args: [Any] = [anchors[index], pixels, w, h, estimate]
                     let output = matcher.call(withArguments: args)
                     if js.exception != nil { throw Problem("Focus registration could not run.") }
-                    guard let values = output?.toArray() as? [NSNumber], values.count == 4 else { return nil }
+                    guard let values = output?.toArray() as? [NSNumber], values.count == 5 else { return nil }
                     dx = values[0].doubleValue / Double(w)
                     dy = values[1].doubleValue / Double(h)
                     zoom = values[2].doubleValue
+                    roll = values[4].doubleValue
+                    guard abs(roll) < 0.052 else { return nil }
                     guard abs(dx) <= 0.066, abs(dy) <= 0.066, abs(zoom - 1) <= 0.061 else { return nil }
                 }
                 // JavaScript estimates offsets from the image center in top-left
                 // image coordinates. Core Image's positive y direction is up.
-                let s = CGFloat(zoom)
-                let tx = (1 - s) * rect.midX + CGFloat(dx) * rect.width
-                let ty = (1 - s) * rect.midY - CGFloat(dy) * rect.height
-                return CGAffineTransform(a: s, b: 0, c: 0, d: s, tx: tx, ty: ty)
+                let a = CGFloat(zoom * cos(roll)), b = CGFloat(-zoom * sin(roll))
+                let tx = (1 - a) * rect.midX + b * rect.midY + CGFloat(dx) * rect.width
+                let ty = (1 - a) * rect.midY - b * rect.midX - CGFloat(dy) * rect.height
+                return CGAffineTransform(a: a, b: b, c: -b, d: a, tx: tx, ty: ty)
             }
             guard let transform else { continue }
             aligned.append(image.transformed(by: transform))
-            overlap = overlap.intersection(rect.applying(transform))
+            // A rotated bounding box includes empty corners. Inset both
+            // axes until every corner maps inside the source rectangle.
+            let scale = hypot(transform.a, transform.b)
+            let margin = abs(transform.b) * max(rect.width, rect.height) / 2
+            let centre = CGPoint(x: rect.midX, y: rect.midY).applying(transform)
+            let w = scale * rect.width - 2 * margin
+            let h = scale * rect.height - 2 * margin
+            overlap = overlap.intersection(CGRect(x: centre.x-w/2, y: centre.y-h/2, width: w, height: h))
         }
         guard aligned.count >= 2, aligned.count * 2 >= images.count else {
             throw Problem("Not enough frames matched. Use a textured subject and keep the phone still.")

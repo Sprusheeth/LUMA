@@ -29,10 +29,10 @@ function render(w,h,dx,dy,s,defocus=false,scene=specimen) {
 function check(w,h,dx,dy,s,blur) {
   const a=render(w,h,0,0,1), b=render(w,h,dx,dy,s,blur)
   const coarse=match(a,b,w,h,[])
-  assert.equal(coarse.length,4,'coarse match failed')
-  const prior=[4*coarse[0],4*coarse[1],coarse[2]]
+  assert.equal(coarse.length,5,'coarse match failed')
+  const prior=[4*coarse[0],4*coarse[1],coarse[2],coarse[4]]
   const fine=match(render(4*w,4*h,0,0,1),render(4*w,4*h,dx,dy,s,blur),4*w,4*h,prior)
-  assert.equal(fine.length,4,'refined match failed')
+  assert.equal(fine.length,5,'refined match failed')
   assert.ok(Math.hypot(fine[0]-4*dx,fine[1]-4*dy)<.2, 'translation error: '+fine)
   assert.ok(Math.abs(fine[2]-s)<.001,'scale error: '+fine)
 }
@@ -51,3 +51,31 @@ for (const [left,right] of [
   [a,a.slice(2)]
 ]) assert.deepEqual(match(left,right,160,120,[]),[])
 console.log('10 stack alignment checks passed')
+
+function rotationCase(deg,seed,dx=0,dy=0,z=1){
+  const f=texture(seed), t=deg*Math.PI/180,c=z*Math.cos(t),s=z*Math.sin(t)
+  function rotated(x,y){
+    return f(80+dx+c*(x-80)-s*(y-60),60+dy+s*(x-80)+c*(y-60))
+  }
+  const run=(k,prior)=>match(...[f,rotated].map(field=>render(160*k,120*k,0,0,1,false,field)),160*k,120*k,prior)
+  const q=run(1,[])
+  assert.equal(q.length,5,'coarse '+[deg,seed])
+  const r=run(4,[4*q[0],4*q[1],q[2],q[4]])
+  assert.equal(r.length,5,'fine '+[deg,seed])
+  let mean=0
+  const A=c-r[2]*Math.cos(r[4]),B=s-r[2]*Math.sin(r[4])
+  for(const x of [-.4,.4])for(const y of [-.3,.3]){
+    mean+=Math.hypot(A*x-B*y+(dx*4-r[0])/640,B*x+A*y+(dy*4-r[1])/640)*4032/4
+  }
+  return mean
+}
+for(const angle of [0,.05,.1,.25,.5,1,2]){
+  const errors=Array.from({length:10},(_,i)=>rotationCase(angle,501+i))
+  console.log('Roll',angle,'mean px',errors.reduce((a,b)=>a+b)/10,'worst',Math.max(...errors))
+  assert.ok(Math.max(...errors)<.5)
+}
+for(const angle of [-1.5,-.25,.3,1.6]){
+  const e=rotationCase(angle,523,.84,-1.15,1.03)
+  console.log('Mixed transform',angle,'error',e)
+  assert.ok(e<.5)
+}

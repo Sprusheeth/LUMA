@@ -33,11 +33,11 @@ function register(a,b,w,h,axis,guess) {
 if(typeof module!=='undefined')module.exports=register
 
 // The returned transform maps a pixel in b onto a pixel in a:
-// a = center + scale * (b - center) + [dx,dy]. Positive dy points down.
+// a = center + scale * R(angle) * (b - center) + [dx,dy]. Positive dy points down.
 // The first pass finds the basin on a 160px image. The second pass
 // refines a supplied estimate on a larger thumbnail. No full-size JS arrays.
 function registerStack(a,b,w,h,prior) {
-  const refine = prior && prior.length === 3
+  const refine = prior && prior.length >= 3
   if (w < 64 || h < 64 || a.length !== w*h || b.length !== w*h) return []
   const cx=(w-1)*0.5, cy=(h-1)*0.5
   const xLimit=w*.065, yLimit=h*.065
@@ -57,12 +57,14 @@ function registerStack(a,b,w,h,prior) {
   // In the bounded search window every sample stays inside the reference.
   // Include normalized local correlations in the final acceptance check
   // to reject false matches from similar smooth gradients.
-  function correlation(dx,dy,scale,region=-1) {
+  function correlation(dx,dy,scale,angle,region=-1) {
+    const c=scale*Math.cos(angle), s=scale*Math.sin(angle)
     let aa=0, bb=0, ab=0, av=0, bv=0, n=0
     for(let i=0;i<samples.length;i+=3){
       const x=samples[i], y=samples[i+1]
       if(region!==-1 && region!==((x>=0?1:0)+(y>=0?2:0)))continue
-      const u=x*scale+cx+dx, v=y*scale+cy+dy
+      const u=x*c-y*s+cx+dx, v=x*s+y*c+cy+dy
+      if(u<0||v<0||u>=w-1||v>=h-1)return -2
       const col=Math.floor(u),row=Math.floor(v)
       const fx=u-col, fy=v-row, k=row*w+col
       const top=a[k]+fx*(a[k+1]-a[k])
@@ -74,13 +76,14 @@ function registerStack(a,b,w,h,prior) {
     if(Math.min(va,vb)<n*9)return -2
     return (ab-av*bv/n)/Math.sqrt(va*vb)
   }
-  let best=[0,0,1,-2]
+  let best=[0,0,1,-2,0]
   const peaks=[]
-  function consider(dx,dy,s,coarse=false) {
+  function consider(dx,dy,s,coarse=false,angle=0) {
+    if(Math.abs(angle)>Math.PI/60)return
     if(Math.abs(dx)>xLimit+.001 || Math.abs(dy)>yLimit+.001 || Math.abs(s-1)>.06001)return
-    const score=correlation(dx,dy,s)
+    const score=correlation(dx,dy,s,angle)
     if(coarse && score>.4)peaks.push([dx,dy,s,score])
-    if(score>best[3])best=[dx,dy,s,score]
+    if(score>best[3])best=[dx,dy,s,score,angle]
   }
   if(!refine) {
     for(let j=-3;j<=3;j++)for(let y=-Math.floor(yLimit);y<=yLimit;y++)
@@ -88,19 +91,29 @@ function registerStack(a,b,w,h,prior) {
     if(best[3]<.45)return []
     if(peaks.some(([x,y,s,r])=>Math.hypot(x-best[0],y-best[1])>3 && r>=best[3]-.005))return []
   } else {
-    consider(prior[0],prior[1],prior[2])
+    consider(prior[0],prior[1],prior[2],false,prior[3]||0)
     if(best[3]===-2)return []
   }
-  for(let step=refine?1:.5;step>=.03125;step/=2) {
+  // Search roll before refining translation and focus breathing jointly.
+  // Keep correlation in slot 3 for clients that also inspect match quality.
+  const radius=Math.max(w,h)/2
+  function rotate(delta,count) {
+    const [x,y,s,,angle]=best
+    for(let k=-count;k<=count;k++) if(k)consider(x,y,s,false,angle+delta*k)
+  }
+  if(!refine)rotate(Math.PI/720,12)
+  for(let step=refine?1:.5;step>=(refine ? .0078125 : .03125);step/=2) {
+    rotate(step/radius,2)
     const [x,y,s]=best
     for(let k=-2;k<=2;k++)for(let j=-2;j<=2;j++)for(let i=-2;i<=2;i++){
-      consider(x+i*step,y+j*step,s+k*step*2/Math.max(w,h))
+      consider(x+i*step,y+j*step,s+k*step/radius,false,best[4])
     }
   }
-  if(best[3]<.58)return []
+  rotate(.00390625/radius,3)
+  if(best[3]<.58 || Math.abs(best[4])>=.052)return []
   let good=0
   for(let region=0;region<4;region++){
-    if(correlation(best[0],best[1],best[2],region)>.48)good++
+    if(correlation(best[0],best[1],best[2],best[4],region)>.48)good++
   }
   return good>=2?best:[]
 }

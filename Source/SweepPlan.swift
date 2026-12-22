@@ -1,3 +1,11 @@
+// A conservative starting policy. Only a device comparison can calibrate it.
+enum CapturePolicy {
+    static func preferDetail(seconds: Double, iso: Float, flash: String) -> Bool {
+        seconds.isFinite && seconds > 0 && seconds <= 1.0/120 &&
+        iso.isFinite && iso > 0 && iso <= 250 && flash == "Off"
+    }
+}
+
 // Normalized actuator positions, not subject distances. These thresholds
 // are conservative starting values for device tests, not lens calibration.
 struct SweepPlan {
