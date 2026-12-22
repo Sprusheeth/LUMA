@@ -111,6 +111,23 @@ function registerStack(a,b,w,h,prior) {
   }
   rotate(.00390625/radius,3)
   if(best[3]<.58 || Math.abs(best[4])>=.052)return []
+  // Different planes in a stationary stack can have very different high
+  // frequencies. Fitting those differences can introduce a false subpixel
+  // warp. Check exact agreement on textured, spatially distributed patches
+  // before moving a frame. Flat backgrounds provide no evidence here.
+  if(refine && Math.hypot(best[0],best[1])+radius*Math.hypot(best[2]-1,best[4])<2) {
+    const n=[0,0,0,0], same=[0,0,0,0]
+    for(let y=3;y<h-3;y+=3) for(let x=3;x<w-3;x+=3){
+      const i=y*w+x, q=(x>=cx?1:0)+(y>=cy?2:0)
+      if(Math.abs(a[i-1]-a[i+1])+Math.abs(a[i-w]-a[i+w])<5)continue
+      n[q]++
+      if(a[i]===b[i] && a[i-1]===b[i-1] && a[i+w]===b[i+w])same[q]++
+    }
+    if(n.every((count,q)=>count>=50 && same[q]>.32*count)){
+      const zero=correlation(0,0,1,0)
+      if(zero>=.58 && zero>=best[3]-.025)best=[0,0,1,zero,0]
+    }
+  }
   let good=0
   for(let region=0;region<4;region++){
     if(correlation(best[0],best[1],best[2],best[4],region)>.48)good++
