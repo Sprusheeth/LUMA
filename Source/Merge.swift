@@ -10,7 +10,14 @@ struct Problem: LocalizedError {
 }
 
 struct Merge {
-    let ci = CIContext(options: [.cacheIntermediates: false])
+    // Keep scene colours in wide gamut until SDR output. Only registration,
+    // focus scores and motion confidence are reduced to eight bits.
+    let ci = CIContext(options: [
+        .cacheIntermediates: false,
+        .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!,
+        .workingFormat: NSNumber(value: CIFormat.RGBAh.rawValue)
+    ])
+    private let display = CGColorSpace(name: CGColorSpace.displayP3)!
     let gray = CGColorSpaceCreateDeviceGray()
 
     func plane(_ image: CIImage, _ w: Int, _ h: Int) throws -> [UInt8] {
@@ -27,7 +34,8 @@ struct Merge {
         return Array(UnsafeBufferPointer(start: p.assumingMemoryBound(to: UInt8.self),count: w*h))
     }
 
-    func run(_ urls: [URL], columns: Int, scriptURL: URL? = nil) throws -> URL {
+    func run(_ urls: [URL], columns: Int, scriptURL: URL? = nil, studio: Bool = false) throws -> URL {
+        guard !studio || columns == 0 else { throw Problem("Studio needs a single, fixed composition.") }
         guard (2...9).contains(urls.count), columns >= 0, columns <= urls.count,
               columns == 0 || urls.count.isMultiple(of: columns) else {
             throw Problem("Use 2–9 frames and complete mosaic rows.")
@@ -55,7 +63,7 @@ struct Merge {
                 throw Problem("Focus stacks support up to 100 MP across all inputs. Try fewer or smaller frames.")
             }
             let registered = try alignStack(images, js: js)
-            let fused = try fuse(registered)
+            let fused = try fuse(registered, studio: studio)
             return try export(fused, bounds: fused.extent)
         }
         var points = [CGPoint.zero]
@@ -136,109 +144,142 @@ struct Merge {
             .applyingGaussianBlur(sigma: 3.5).cropped(to: image.extent)
     }
 
-    // Score bytes are sRGB-encoded contrast. A small floor lets flat regions
+    // Score bytes are gamma-encoded contrast. A small floor lets flat regions
     // average across frames, and the fourth power favors genuinely sharp edges.
     private static let weights: [Float] = (0...255).map { score in
         let d = Float(max(8, score)) / 64
         return d * d * d * d
     }
-    private static let linear: [Float] = (0...255).map { byte in
-        let v = Double(byte) / 255
-        return Float(v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4))
-    }
-    private static let encoded: [UInt8] = (0...4096).map { index in
-        let v = Double(index) / 4096
-        let gamma = v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055
-        return UInt8(clamping: Int((gamma * 255).rounded()))
+    // Compare low-frequency colour to the first, in-focus reference. Fine
+    // texture can change with focus. A large local shift in mean colour is
+    // likelier to be movement, occlusion or parallax. These thresholds are
+    // deliberately conservative and need tuning on real iPhone sequences.
+    private static let confidence: [Float] = (0...255).map { delta in
+        let t = min(1, max(0, Float(delta - 12) / 28))
+        return 1 - t * t * (3 - 2 * t)
     }
 
-    // Weighted sum divided by total confidence in linear light. Only one strip of
-    // floating-point sums and two byte buffers are needed, independent of depth.
+    // Weighted sum divided by total confidence in linear light. Only one
+    // strip of scratch storage is needed, independent of stack depth.
     // The final RGBA output and decoder surfaces still scale with resolution.
-    private func fuse(_ frames: [CIImage]) throws -> CIImage {
+    func fuse(_ frames: [CIImage], studio: Bool = false) throws -> CIImage {
         guard frames.count >= 2, let first = frames.first,
               first.extent.origin == .zero, first.extent == first.extent.integral,
               !first.extent.isEmpty, frames.allSatisfy({ $0.extent == first.extent }),
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else {
+              let space = CGColorSpace(name: CGColorSpace.linearDisplayP3) else {
             throw Problem("Need at least two aligned frames with matching bounds.")
         }
         let width = Int(first.extent.width), height = Int(first.extent.height)
-        let rowBytes = width * 4
-        let stripHeight = max(1, 786_432 / width)
+        let rowBytes = width * 8
+        let stripHeight = max(1, 262_144 / width)
         // Core Image's Y axis points up. Check bitmap row order once so a
         // strip's bytes land in the same place as in a whole-frame render.
         let bottom = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
         let probe = bottom.composited(over: CIImage(color: .black))
         let pair = CGRect(x: 0, y: 0, width: 1, height: 2)
-        var bytes = [UInt8](repeating: 0, count: 8)
+        var bytes = [UInt16](repeating: 0, count: 8)
         bytes.withUnsafeMutableBytes { buf in
-            ci.render(probe, toBitmap: buf.baseAddress!, rowBytes: 4, bounds: pair,
-                      format: .RGBA8, colorSpace: space)
+            ci.render(probe, toBitmap: buf.baseAddress!, rowBytes: 8, bounds: pair,
+                      format: .RGBA16, colorSpace: space)
         }
-        guard abs(Int(bytes[0]) - Int(bytes[4])) > 128 else {
+        guard abs(Int(bytes[0]) - Int(bytes[4])) > 32768 else {
             throw Problem("Could not initialize image processing.")
         }
         let bottomFirst = bytes[0] > bytes[4]
-        let roundTrip = CIImage(bitmapData: Data(bytes), bytesPerRow: 4, size: pair.size,
-                                format: .RGBA8, colorSpace: space)
+        let pixels = bytes.withUnsafeBytes { Data($0) }
+        let roundTrip = CIImage(bitmapData: pixels, bytesPerRow: 8, size: pair.size,
+                                format: .RGBA16, colorSpace: space)
         bytes.withUnsafeMutableBytes { buf in
-            ci.render(roundTrip, toBitmap: buf.baseAddress!, rowBytes: 4, bounds: bottom.extent,
-                      format: .RGBA8, colorSpace: space)
+            ci.render(roundTrip, toBitmap: buf.baseAddress!, rowBytes: 8, bounds: bottom.extent,
+                      format: .RGBA16, colorSpace: space)
         }
-        let flip = bytes[0] < 128
-        let maps = frames.map { focusMap($0) }
-        let linear = Self.linear, encoded = Self.encoded, weights = Self.weights
+        let flip = bytes[0] < 32768
+        // Studio keeps focus fixed. A sharpness score would reward noise.
+        // Compare both point colour and local average against the anchor.
+        let maps = studio ? frames : frames.map { focusMap($0) }
+        let means = frames.map { $0.clampedToExtent().applyingGaussianBlur(sigma: 4).cropped(to: $0.extent) }
+        let weights = Self.weights, confidence = Self.confidence
         var result = Data(count: rowBytes * height)
         try result.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) throws -> Void in
-            let output = raw.bindMemory(to: UInt8.self)
+            let output = raw.bindMemory(to: UInt16.self)
             for y in stride(from: 0, to: height, by: stripHeight) {
                 let rows = min(stripHeight, height - y)
                 let bounds = CGRect(x: 0, y: y, width: width, height: rows)
                 let count = width * rows
                 var sums = [SIMD4<Float>](repeating: .zero, count: count)
-                var color = [UInt8](repeating: 0, count: count * 4)
-                var score = color
+                var color = [UInt16](repeating: 0, count: count * 4)
+                var score = [UInt8](repeating: 0, count: count * 4)
+                var mean = score, anchor = score
+                var anchorPoint = [UInt8]()
                 for i in frames.indices {
                     try Task.checkCancellation()
                     autoreleasepool {
                         color.withUnsafeMutableBytes { buf in
                             ci.render(frames[i], toBitmap: buf.baseAddress!, rowBytes: rowBytes,
-                                      bounds: bounds, format: .RGBA8, colorSpace: space)
+                                      bounds: bounds, format: .RGBA16, colorSpace: space)
                         }
                         score.withUnsafeMutableBytes { buf in
-                            ci.render(maps[i], toBitmap: buf.baseAddress!, rowBytes: rowBytes,
-                                      bounds: bounds, format: .RGBA8, colorSpace: space)
+                            ci.render(maps[i], toBitmap: buf.baseAddress!, rowBytes: width * 4,
+                                      bounds: bounds, format: .RGBA8, colorSpace: display)
+                        }
+                        mean.withUnsafeMutableBytes { buf in
+                            ci.render(means[i], toBitmap: buf.baseAddress!, rowBytes: width * 4,
+                                      bounds: bounds, format: .RGBA8, colorSpace: display)
                         }
                     }
+                    if i == 0 { anchor = mean }
+                    if studio && i == 0 { anchorPoint = score }
                     for p in 0..<count {
                         let j = p * 4
-                        let rgb = SIMD4<Float>(linear[Int(color[j])], linear[Int(color[j+1])],
-                                               linear[Int(color[j+2])], 1)
-                        sums[p] += rgb * weights[Int(score[j])]
+                        let delta = max(abs(Int(mean[j]) - Int(anchor[j])),
+                                        abs(Int(mean[j+1]) - Int(anchor[j+1])),
+                                        abs(Int(mean[j+2]) - Int(anchor[j+2])))
+                        let weight: Float
+                        if studio {
+                            let pointDelta = max(abs(Int(score[j]) - Int(anchorPoint[j])),
+                                                 abs(Int(score[j+1]) - Int(anchorPoint[j+1])),
+                                                 abs(Int(score[j+2]) - Int(anchorPoint[j+2])))
+                            // Identical weights over stable areas, then a soft
+                            // transition to the original as evidence diverges.
+                            weight = confidence[max(delta, pointDelta)]
+                        } else {
+                            weight = weights[Int(score[j])] * confidence[delta]
+                        }
+                        let rgb = SIMD4<Float>(Float(color[j]), Float(color[j+1]), Float(color[j+2]), 1)
+                        sums[p] += rgb * weight
                     }
                 }
-                let offset = (bottomFirst ? y : height - y - rows) * rowBytes
+                let offset = (bottomFirst ? y : height - y - rows) * width * 4
                 for p in 0..<count {
                     let j = offset + 4 * p
                     let sum = sums[p]
-                    let scale = Float(4096) / sum.w
-                    output[j]   = encoded[Int((sum.x * scale).rounded())]
-                    output[j+1] = encoded[Int((sum.y * scale).rounded())]
-                    output[j+2] = encoded[Int((sum.z * scale).rounded())]
-                    output[j+3] = 255
+                    // The anchor always has positive weight, even over a flat field.
+                    let scale = 1 / sum.w
+                    output[j]   = UInt16(clamping: Int((sum.x * scale).rounded()))
+                    output[j+1] = UInt16(clamping: Int((sum.y * scale).rounded()))
+                    output[j+2] = UInt16(clamping: Int((sum.z * scale).rounded()))
+                    output[j+3] = UInt16.max
                 }
             }
         }
         let output = CIImage(bitmapData: result, bytesPerRow: rowBytes, size: first.extent.size,
-                             format: .RGBA8, colorSpace: space)
+                             format: .RGBA16, colorSpace: space)
         return flip ? output.oriented(.downMirrored) : output
     }
 
-    private func export(_ image: CIImage, bounds: CGRect) throws -> URL {
+    func export(_ image: CIImage, bounds: CGRect) throws -> URL {
         try Task.checkCancellation()
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Luma-\(Int(bounds.width))x\(Int(bounds.height))-\(UUID().uuidString.prefix(5)).png")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("PHOTERYN-\(Int(bounds.width))x\(Int(bounds.height))-\(UUID().uuidString).png")
         do {
-            try ci.writePNGRepresentation(of:image.cropped(to:bounds),to:url,format:.RGBA8,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!)
+            try ci.writePNGRepresentation(of: image.cropped(to: bounds), to: url,
+                                          format: .RGBA16, colorSpace: display)
+            try Task.checkCancellation()
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let file = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  file.bitsPerComponent == 16, file.width == Int(bounds.width),
+                  file.height == Int(bounds.height) else {
+                throw Problem("Could not verify the 16-bit PNG. Check available storage.")
+            }
             return url
         } catch {
             try? FileManager.default.removeItem(at: url)

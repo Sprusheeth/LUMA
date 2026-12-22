@@ -1,5 +1,9 @@
 // !$*UTF8*$!
 { archiveVersion = 1; classes = {}; objectVersion = 56; objects = {
+000000000000000000000082 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HorizonGuide.swift; sourceTree = "<group>"; };
+000000000000000000000083 = { isa = PBXBuildFile; fileRef = 000000000000000000000082; };
+000000000000000000000080 = { isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+000000000000000000000081 = { isa = PBXBuildFile; fileRef = 000000000000000000000080; };
 000000000000000000000061 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SweepPlan.swift; sourceTree = "<group>"; };
 000000000000000000000071 = { isa = PBXBuildFile; fileRef = 000000000000000000000061; };
 000000000000000000000060 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Alignment.swift; sourceTree = "<group>"; };
@@ -14,12 +18,12 @@
 000000000000000000000017 = { isa = PBXBuildFile; fileRef = 00000000000000000000000D; };
 000000000000000000000001 = { isa = PBXProject; buildConfigurationList = 00000000000000000000001E; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en,Base); mainGroup = 000000000000000000000002; productRefGroup = 000000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (000000000000000000000006); };
 000000000000000000000002 = { isa = PBXGroup; children = (000000000000000000000003,000000000000000000000004); sourceTree = "<group>"; };
-000000000000000000000003 = { isa = PBXGroup; path = Source; children = (000000000000000000000061,000000000000000000000060,00000000000000000000000A,00000000000000000000000B,00000000000000000000000C,00000000000000000000000D); sourceTree = "<group>"; };
+000000000000000000000003 = { isa = PBXGroup; path = Source; children = (000000000000000000000082,000000000000000000000080,000000000000000000000061,000000000000000000000060,00000000000000000000000A,00000000000000000000000B,00000000000000000000000C,00000000000000000000000D); sourceTree = "<group>"; };
 000000000000000000000004 = { isa = PBXGroup; name = Products; children = (000000000000000000000005); sourceTree = "<group>"; };
 000000000000000000000005 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = Luma.app; sourceTree = BUILT_PRODUCTS_DIR; };
 000000000000000000000006 = { isa = PBXNativeTarget; name = Luma; productName = Luma; buildConfigurationList = 00000000000000000000001F; buildPhases = (000000000000000000000007,000000000000000000000008,000000000000000000000009); buildRules = (); dependencies = (); productReference = 000000000000000000000005; productType = "com.apple.product-type.application"; };
-000000000000000000000007 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000071,000000000000000000000070,000000000000000000000014,000000000000000000000015,000000000000000000000016); runOnlyForDeploymentPostprocessing = 0; };
-000000000000000000000008 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000017); runOnlyForDeploymentPostprocessing = 0; };
+000000000000000000000007 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000083,000000000000000000000071,000000000000000000000070,000000000000000000000014,000000000000000000000015,000000000000000000000016); runOnlyForDeploymentPostprocessing = 0; };
+000000000000000000000008 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000081,000000000000000000000017); runOnlyForDeploymentPostprocessing = 0; };
 000000000000000000000009 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 00000000000000000000001E = { isa = XCConfigurationList; buildConfigurations = (000000000000000000000028,000000000000000000000029); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 000000000000000000000028 = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
@@ -42,14 +46,17 @@ PRODUCT_NAME = Luma;
 SWIFT_VERSION = 5.0;
 TARGETED_DEVICE_FAMILY = 1;
 GENERATE_INFOPLIST_FILE = YES;
-MARKETING_VERSION = 0.3;
-CURRENT_PROJECT_VERSION = 3;
+MARKETING_VERSION = 0.4;
+INFOPLIST_KEY_CFBundleDisplayName = PHOTERYN;
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+CURRENT_PROJECT_VERSION = 4;
+INFOPLIST_KEY_NSMotionUsageDescription = "Show a level horizon when the camera guide is on.";
 INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save your photos and recordings to Photos.";
 INFOPLIST_KEY_NSCameraUsageDescription = "Frame and capture photos and videos.";
 INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record sound with video.";
 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 }; };
 00000000000000000000002B = { isa = XCBuildConfiguration; name = Release; buildSettings = {
 CODE_SIGN_STYLE = Automatic;
@@ -58,13 +65,16 @@ PRODUCT_NAME = Luma;
 SWIFT_VERSION = 5.0;
 TARGETED_DEVICE_FAMILY = 1;
 GENERATE_INFOPLIST_FILE = YES;
-MARKETING_VERSION = 0.3;
-CURRENT_PROJECT_VERSION = 3;
+MARKETING_VERSION = 0.4;
+INFOPLIST_KEY_CFBundleDisplayName = PHOTERYN;
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+CURRENT_PROJECT_VERSION = 4;
+INFOPLIST_KEY_NSMotionUsageDescription = "Show a level horizon when the camera guide is on.";
 INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save your photos and recordings to Photos.";
 INFOPLIST_KEY_NSCameraUsageDescription = "Frame and capture photos and videos.";
 INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record sound with video.";
 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 }; };
 }; rootObject = 000000000000000000000001; }

@@ -1,28 +1,23 @@
-# LUMA build guide
+# PHOTERYN build guide
 
-## Windows checks
+## Run checks on Windows or macOS
 
-Open a terminal in the directory containing Luma.xcodeproj. Run with Node 20 or later.
+From the repository root with Node 20 or newer run the following commands.
 
     node test.cjs
     node alignment.test.cjs
     node verify.cjs
 
-## Optional cloud build
+## Cloud build
 
-Use a private repository if you want an online build. Put the **contents** of this folder on the default branch, including .github/workflows/ios.yml, the top-level .cjs files, Source, Tests and Luma.xcodeproj. Keep the nested directories intact. No Apple credentials or signing certificates belong in this repository.
+The PHOTERYN iPhone build runs on manual dispatch or when a push to main includes [build-ios] in the head commit message. It runs the Node checks, focus planner and native synthetic image tests, then compiles an unsigned arm64 app with Xcode. The application display name is PHOTERYN. The Xcode project, scheme and executable are still named Luma.
 
-Check your Actions usage allowance before starting a macOS job. Select Actions → Luma iPhone build → Run workflow. The build job runs on manual dispatch or when a push to main has [build-ios] in its head commit message. Other pushes skip the job. It executes the checks above, compiles the focus planner tests and synthetic Core Image merge tests on macOS, and attempts an unsigned device build. The job prefers Xcode 26.3 and falls back to the default Xcode on the macOS runner.
+Download PHOTERYN-iPhone-unsigned from the successful Actions run within seven days. Unzip the artifact and compare the following hash with the summary.
 
-After a successful run, download Luma-iPhone-unsigned within seven days. Unzip the artifact, then compare the PowerShell result below with the run summary.
+    Get-FileHash .\PHOTERYN-unsigned.ipa -Algorithm SHA256
 
-    Get-FileHash .\Luma-unsigned.ipa -Algorithm SHA256
+The IPA needs signing before installation. Use the same signing identity and bundle ID as the previous installation to attempt an in-place upgrade. Preserve any pending captures first. No signing keys or Apple account credentials belong in this repository.
 
-The IPA is unsigned and cannot be installed directly. This workflow does not send it to TestFlight or the App Store.
+## Mac and iPhone
 
-## Run with a Mac and an iPhone
-
-Open Luma.xcodeproj in Xcode. Choose your team under Signing & Capabilities and use a unique bundle identifier. Connect the unlocked phone, trust the Mac, enable Developer Mode if prompted, choose the iPhone as the destination and press Command-R. Use the actual phone for manual focus, memory, camera and image quality checks.
-
-[GitHub manual workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow) · [Xcode device support](https://developer.apple.com/xcode/system-requirements/)
-
+Open Luma.xcodeproj with Xcode 26 or newer. Choose the Luma scheme, select your team under Signing & Capabilities, and use a provisioned identifier. Connect the unlocked phone, trust the Mac, enable Developer Mode if prompted and run on the device. Follow [the checklist](DEVICE.md).

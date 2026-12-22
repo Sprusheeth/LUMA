@@ -1,23 +1,30 @@
-# LUMA 0.3 · iPhone 17
+# PHOTERYN 0.4
 
-A portrait camera prototype built with SwiftUI, AVFoundation, Core Image and JavaScriptCore. One press in **Auto Macro** captures multiple focus distances from the same position. No manual frame selection or movement is required.
+Light. Preserved.
 
-## First exposure
+An iPhone camera for photographs, automatic stacking, imported image merges and video. The baseline device is the standard iPhone 17. Build with Xcode 26 or newer. The project and signing identifier retain their historic Luma names for upgrade compatibility.
 
-1. Choose Auto Macro, center a textured still subject in bright, steady light and keep the phone in place. For the first test, use a printed page on a slope.
-2. Tap the shutter once. Give the camera permission to add photos. Keep still until blending starts. Tap Cancel during capture to abandon the sequence.
-3. Check the saved PNG in Photos. Compare the near and far letters with a single ultra-wide photo at the same scale. Look for duplicated edges or halos. See RESEARCH.md for additional checks.
+## Viewfinder
 
-The rear ultra-wide must support custom focus. The first exposure uses the exact autofocus position. The planner requests three exposures in low light or resource-constrained conditions, seven for a fast exposure at low ISO if the images fit the processing limit, and five otherwise. These thresholds and the normalized focus steps are initial engineering choices that still require iPhone calibration. The camera requests the supported JPEG size closest to 12 MP, with a 16 MP per-frame ceiling. The stack is limited to 100 MP of total source pixels. Output uses the common crop, so its dimensions can be smaller than an individual shot.
+The upper capsule selects format and resolution. The sliders menu contains a grid, a motion-based horizon level, supported timer and flash controls, and Retry save when a capture is pending. The level hides at steep roll angles or with the phone facing straight up or down. Tap the preview to focus. Select a measurement in the control strip to adjust it. A timed capture can be stopped by pressing the shutter again.
 
-The alignment stage matches each shot to the first, allowing small shifts and changes in magnification during focusing. It rejects unreliable matches. The blending stage measures local detail and combines aligned pixels in linear light, one strip at a time. This extends depth of field. It does not enlarge the scene or provide super-resolution. Rotation, moving objects, perspective changes, and low-texture scenes can spoil a stack.
+| Mode | Operation |
+| --- | --- |
+| Photo | Choose Auto for an intermediate resolution where available or Maximum for the largest advertised dimensions. The menu reports the last direct photo's pixel dimensions. A deferred capture finishes in Photos. |
+| Studio | Hold still and press once. The main camera captures four same-focus exposures, or three under constrained conditions. Matching areas are averaged in linear light. Disagreement reduces the contribution of other frames. |
+| Macro | Center a textured subject under steady light. The Ultra Wide changes focus electronically for three, five or seven shots. Hold the camera still until blending begins. |
+| Video | Records with the active lens, requesting 4K if available. Check the format indicator for silent capture when the microphone is unavailable. |
 
-## Other modes
+Changing ISO or time selects manual exposure with speed priority and flash disabled. Selecting EV returns to auto exposure. RAW availability depends on the active physical lens. Maximum is a request ceiling. This version does not offer dual-camera fusion, super-resolution or a claim of medium-format equivalence.
 
-Photo supports tap focus, manual exposure, focus, zoom, white balance, timer, flash and image formats where the physical lens supports them. Video requests 4K where possible, with optional microphone access. Merge Lab can stack 2–9 matching photos from the picker or assemble a separately photographed mosaic. Mosaic requires complete rows in reading order and 25–40% overlap. Export the PNG before leaving Merge Lab.
+## Files and recovery
 
-## Build and test
+Studio and Macro use JPEG inputs near 12 MP per frame where supported. Aligned frames are cropped to common coverage. The 16-bit Display P3 PNG is an SDR processing output. Its bit depth does not change the precision of the source or imply HDR. Fast movement, parallax, clipped channels and moving reflections can still cause artifacts. Inspect small text, texture and transitions against a single shot.
 
-See BUILD.md. The Windows-compatible tests check geometry and project structure. Swift and Apple frameworks require Apple tools. This package is a source preview with no claim of a successful Xcode build or measured device results.
+For imported frames, open Merge. Select matching photos in order for a focus stack or overlapping grid, then export the resulting PNG before closing. Focus stacks accept at most 100 million input pixels in total. The app processes images locally.
 
+A pending camera save is staged in private application storage when space permits. Use Retry save promptly after granting Photos access. iOS may expire the resources behind a deferred proxy. The autofocus JPEG is retained through a stack failure and removed after successful composite import or explicit cancellation. Successful composites do not include a permanent archive of the originals. A crash between import and cleanup can leave a duplicate pending. Do not uninstall with pending captures.
 
+## Validation
+
+See [build guide](BUILD.md) and [device checklist](DEVICE.md). The original logo is in [Design](Design/PHOTERYN.svg).

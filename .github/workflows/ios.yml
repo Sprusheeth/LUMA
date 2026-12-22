@@ -1,4 +1,4 @@
-name: Luma iPhone build
+name: PHOTERYN iPhone build
 
 "on":
   workflow_dispatch:
@@ -60,6 +60,8 @@ jobs:
           test -x "$app/Luma"
           xcrun lipo "$app/Luma" -verify_arch arm64
           test -s "$app/register.js"
+          test -s "$app/Assets.car"
+          test "$(plutil -extract CFBundleDisplayName raw -o - "$app/Info.plist")" = PHOTERYN
           plutil -lint "$app/Info.plist"
           for key in NSCameraUsageDescription NSMicrophoneUsageDescription NSPhotoLibraryAddUsageDescription; do
             test -n "$(plutil -extract "$key" raw -o - "$app/Info.plist")"
@@ -67,12 +69,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/package/Payload" "$GITHUB_WORKSPACE/output"
           cd "$RUNNER_TEMP/package"
           ditto "$app" Payload/Luma.app
-          ipa="$GITHUB_WORKSPACE/output/Luma-unsigned.ipa"
+          ipa="$GITHUB_WORKSPACE/output/PHOTERYN-unsigned.ipa"
           ditto -c -k --norsrc --keepParent Payload "$ipa"
           unzip -tq "$ipa"
           unzip -Z1 "$ipa" | grep -Fx 'Payload/Luma.app/Luma'
           cd "$GITHUB_WORKSPACE/output"
-          shasum -a 256 Luma-unsigned.ipa > SHA256.txt
+          shasum -a 256 PHOTERYN-unsigned.ipa > SHA256.txt
           echo "$GITHUB_SHA" > commit.txt
           xcodebuild -version >> commit.txt
           cat SHA256.txt >> "$GITHUB_STEP_SUMMARY"
@@ -80,7 +82,7 @@ jobs:
       - name: Save the build for seven days
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: Luma-iPhone-unsigned
+          name: PHOTERYN-iPhone-unsigned
           path: output/
           retention-days: 7
           compression-level: 0

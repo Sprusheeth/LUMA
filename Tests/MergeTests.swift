@@ -8,7 +8,69 @@ import Foundation
 enum MergeTests {
     static let width = 768, height = 576
     static let rgb = CGColorSpace(name: CGColorSpace.sRGB)!
+    static let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
     static let engine = Merge()
+
+    // The second frame disagrees completely on a local patch. A simple average
+    // turns the green patch yellow, and an sRGB round trip reduces its gamut.
+    static func withPatch(_ frame: CIImage, green: Bool) -> CIImage {
+        let pixel: [UInt8] = green ? [0,255,0,255] : [255,0,0,255]
+        let chip = CIImage(bitmapData: Data(pixel), bytesPerRow: 4,
+                           size: CGSize(width: 1, height: 1), format: .RGBA8, colorSpace: p3)
+        let patch = CGRect(x: width/2 - 32, y: height/4 - 32, width: 64, height: 64)
+        return chip.clampedToExtent().cropped(to: patch).composited(over: frame)
+    }
+
+    static func verifyPatch(_ image: CIImage) {
+        let bounds = CGRect(x: floor(image.extent.midX), y: floor(image.extent.height/4),
+                            width: 1, height: 1)
+        var pixel = [UInt8](repeating: 0, count: 4)
+        pixel.withUnsafeMutableBytes { buffer in
+            engine.ci.render(image, toBitmap: buffer.baseAddress!, rowBytes: 4, bounds: bounds,
+                             format: .RGBA8, colorSpace: p3)
+        }
+        print("Display P3 reference patch after fusion \(pixel)")
+        precondition(pixel[0] < 20 && pixel[1] > 245 && pixel[2] < 20 && pixel[3] == 255,
+                     "Lost P3 colour, misplaced strip or ghosted local motion")
+    }
+
+    static func verifyStudio() throws {
+        // Deterministic simulated sensor noise on a flat, stationary field.
+        // Keep synthetic values inside the stable confidence window.
+        let side = 192
+        let bounds = CGRect(x: 0, y: 0, width: side, height: side)
+        var state: UInt32 = 0x71BD2E11
+        var frames: [CIImage] = []
+        for _ in 0..<4 {
+            var pixels = [UInt8]()
+            pixels.reserveCapacity(side * side * 4)
+            for _ in 0..<(side * side) {
+                state = state &* 1664525 &+ 1013904223
+                let value = UInt8(123 + (state >> 16) % 11)
+                pixels.append(contentsOf: [value, value, value, 255])
+            }
+            frames.append(CIImage(bitmapData: Data(pixels), bytesPerRow: side * 4,
+                                  size: bounds.size, format: .RGBA8, colorSpace: p3))
+        }
+        func rms(_ image: CIImage) -> Double {
+            var pixels = [UInt8](repeating: 0, count: side * side * 4)
+            pixels.withUnsafeMutableBytes { buffer in
+                engine.ci.render(image, toBitmap: buffer.baseAddress!, rowBytes: side * 4,
+                                 bounds: bounds, format: .RGBA8, colorSpace: p3)
+            }
+            var squared = 0.0
+            for i in stride(from: 0, to: pixels.count, by: 4) {
+                let error = Double(pixels[i]) - 128
+                squared += error * error
+            }
+            return sqrt(squared / Double(side * side))
+        }
+        let single = rms(frames[0])
+        let stack = try engine.fuse(frames, studio: true)
+        let merged = rms(stack)
+        print("Synthetic four-frame Studio RMS noise, original \(single), merged \(merged)")
+        precondition(single > 2.5 && merged < single * 0.68, "Studio failed to reduce synthetic noise")
+    }
 
     static func fixture(leftSharp: Bool) -> CIImage {
         var data = [UInt8]()
@@ -54,7 +116,9 @@ enum MergeTests {
             try engine.ci.writePNGRepresentation(of: frame, to: url, format: .RGBA8, colorSpace: rgb)
             return url
         }
+        let start = Date()
         let output = try engine.run(urls, columns: 0, scriptURL: js)
+        print("Two-frame \(width)x\(height) registration, stack and export \(Date().timeIntervalSince(start)) s")
         defer { try? fm.removeItem(at: output) }
         guard let result = CIImage(contentsOf: output) else { throw Problem("Unreadable test PNG") }
         precondition(result.extent.width > 730 && result.extent.height > 540, "Excessive crop")
@@ -65,6 +129,16 @@ enum MergeTests {
             print("Left patch \(left), soft \(low), stacked \(actual), sharp \(high)")
             precondition(high > low + 4 && actual > low + 0.45 * (high - low), "Missing detail")
         }
-        print("Core Image stack and PNG readback passed.")
+        let header = try Data(contentsOf: output).prefix(25)
+        precondition(header.count == 25 && header[24] == 16, "Expected a 16-bit PNG IHDR")
+        let fused = try engine.fuse([withPatch(a, green: true), withPatch(b, green: false)])
+        let wideOutput = try engine.export(fused, bounds: fused.extent)
+        defer { try? fm.removeItem(at: wideOutput) }
+        guard let wide = CIImage(contentsOf: wideOutput) else { throw Problem("Unreadable P3 test PNG") }
+        verifyPatch(wide)
+        let stationary = try engine.fuse([withPatch(a, green: true), withPatch(a, green: false)], studio: true)
+        verifyPatch(stationary)
+        try verifyStudio()
+        print("Core Image stack, 16-bit PNG readback, Studio and wide-gamut reference checks passed.")
     }
 }

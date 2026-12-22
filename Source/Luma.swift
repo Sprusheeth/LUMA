@@ -5,13 +5,44 @@ import Photos
 import AVFoundation
 import UIKit
 
-@main struct Luma: App {
+@main struct Photeryn: App {
     var body: some Scene {
         WindowGroup {
             Finder()
                 .preferredColorScheme(.dark)
-                .tint(.yellow)
+                .tint(.signal)
         }
+    }
+}
+
+private extension Color {
+    static let signal = Color(red: 1, green: 0.76, blue: 0.31)
+    static let ivory = Color(red: 0.969, green: 0.957, blue: 0.933)
+}
+
+private struct InstrumentGlass: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    let interactive: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if opaque {
+            content.background(Color(white: 0.14), in: Capsule())
+        } else if #available(iOS 26.0, *) {
+            if interactive {
+                content.glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                content.glassEffect(.regular, in: Capsule())
+            }
+        } else {
+            content.background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 0.7).allowsHitTesting(false))
+        }
+    }
+}
+
+private extension View {
+    func instrument(_ interactive: Bool = false) -> some View {
+        modifier(InstrumentGlass(interactive: interactive))
     }
 }
 
@@ -20,13 +51,43 @@ final class LensView: UIView {
     var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
     var focus: ((CGPoint) -> Void)?
 
+    private var coordinator: AVCaptureDevice.RotationCoordinator?
+    private var observation: NSKeyValueObservation?
+    private var configuredID: String?
+
+    func attach(_ device: AVCaptureDevice?) {
+        guard device?.uniqueID != configuredID else { rotate(); return }
+        configuredID = device?.uniqueID
+        observation = nil
+        coordinator = nil
+        guard let device else { return }
+        let rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: preview)
+        coordinator = rotation
+        observation = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.rotate() }
+        }
+    }
+
+    private func rotate() {
+        guard let angle = coordinator?.videoRotationAngleForHorizonLevelPreview,
+              let connection = preview.connection,
+              connection.videoRotationAngle != angle,
+              connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        rotate()
+    }
+
     @objc func tapped(_ gesture: UITapGestureRecognizer) {
         let p = gesture.location(in: self)
         let interest = preview.captureDevicePointConverted(fromLayerPoint: p)
         guard (0...1).contains(interest.x), (0...1).contains(interest.y) else { return }
         focus?(interest)
         let box = UIView(frame: CGRect(x: p.x-32, y: p.y-32, width: 64, height: 64))
-        box.layer.borderColor = UIColor.systemYellow.cgColor
+        box.layer.borderColor = UIColor(Color.signal).cgColor
         box.layer.borderWidth = 1.5
         box.layer.cornerRadius = 7
         box.isUserInteractionEnabled = false
@@ -39,17 +100,22 @@ final class LensView: UIView {
 
 struct Preview: UIViewRepresentable {
     let camera: Camera
+    let device: AVCaptureDevice?
+    let onFocus: (CGPoint) -> Void
 
     func makeUIView(context: Context) -> LensView {
         let v = LensView()
         v.preview.session = camera.session
         v.preview.videoGravity = .resizeAspect
-        v.focus = camera.tap
+        v.focus = onFocus
         v.addGestureRecognizer(UITapGestureRecognizer(target: v, action: #selector(LensView.tapped(_:))))
         return v
     }
 
-    func updateUIView(_ view: LensView, context: Context) {}
+    func updateUIView(_ view: LensView, context: Context) {
+        view.focus = onFocus
+        view.attach(device)
+    }
 }
 
 private struct CompositionGuides: View {
@@ -81,7 +147,7 @@ private struct CompositionGuides: View {
                     }
                 }
                 context.stroke(target, with: .color(.black.opacity(0.5)), lineWidth: 3)
-                context.stroke(target, with: .color(.yellow), lineWidth: 1.5)
+                context.stroke(target, with: .color(.signal), lineWidth: 1.5)
             }
         }
         .allowsHitTesting(false)
@@ -93,10 +159,16 @@ struct Finder: View {
     @StateObject private var cam = Camera()
     @Environment(\.scenePhase) private var scenePhase
     @State private var macro = false
-    @State private var key = "Zoom"
+    @State private var studio = false
+    private var stacking: Bool { macro || studio }
+    @State private var key = ""
+    @State private var adjusted = Set<String>()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var selection
     @State private var format = "JPEG"
     @State private var flash = "Off"
-    @State private var grid = true
+    @AppStorage("photeryn.grid") private var grid = false
+    @AppStorage("photeryn.level") private var level = false
     @State private var lab = false
     @State private var delay = 0
     @State private var remaining = 0
@@ -116,13 +188,14 @@ struct Finder: View {
         PHPhotoLibrary.authorizationStatus(for: .addOnly) == .denied
     }
 
-    private func change(_ device: AVCaptureDevice, video: Bool = false, autoMacro: Bool = false) {
+    private func change(_ device: AVCaptureDevice, video: Bool = false, autoMacro: Bool = false, studio: Bool = false) {
         macro = autoMacro
-        format = "JPEG"
+        self.studio = studio
         flash = "Off"
-        key = "Zoom"
-        if autoMacro || video { delay = 0 }
-        cam.configure(device, video)
+        key = ""
+        adjusted.removeAll()
+        if autoMacro || studio || video { delay = 0 }
+        cam.configure(device, video, autoMacro || studio)
     }
 
     private func label(_ device: AVCaptureDevice) -> String {
@@ -134,105 +207,155 @@ struct Finder: View {
         }
     }
 
+    private var raw: Bool { format.contains("RAW") }
+    private var opposite: AVCaptureDevice? {
+        if selected?.position == .front { return mainLens ?? ultra }
+        return cam.lenses.first { $0.position == .front && $0.deviceType == .builtInUltraWideCamera }
+            ?? cam.lenses.first { $0.position == .front }
+    }
+    private var animation: Animation? { reduceMotion ? nil : .snappy(duration: 0.24) }
+    private var captureInfo: String {
+        if studio { return "AVG  ·  PNG" }
+        if macro { return "STACK  ·  PNG" }
+        if cam.video { return cam.maximum }
+        if raw { return format }
+        return "\(format)  ·  \(cam.manualExposure ? "M" : (cam.useMax ? "MAX" : "AUTO"))"
+    }
+
     private var bar: some View {
-        HStack(spacing: 6) {
-            Text("LUMA").tracking(3).bold()
-            Spacer(minLength: 2)
-            if macro {
-                Text("Ultra Wide").font(.caption.weight(.medium))
-                Text("PNG").font(.caption.monospaced()).foregroundStyle(.yellow)
-            } else {
-                Text(cam.maximum).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                if !cam.video {
-                    Menu(format) {
-                        ForEach(cam.formats, id: \.self) { f in
-                            Button(f) { format = f }
-                        }
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image("BrandMark").resizable().scaledToFit().frame(width: 27, height: 27)
+                Text("PHOTERYN").font(.system(size: 13, weight: .semibold)).tracking(1.8)
+                    .foregroundStyle(Color.ivory)
+            }
+            .accessibilityElement(children: .ignore).accessibilityLabel("Photeryn")
+            .shadow(color: .black, radius: 4)
+            Spacer(minLength: 0)
+            Menu {
+                if !stacking && !cam.video {
+                    Picker("Format", selection: $format) {
+                        ForEach(cam.formats, id: \.self) { Text($0) }
                     }
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityLabel("Format, \(format)")
-                    Menu {
+                    if !raw && !cam.manualExposure {
+                        Picker("Photo resolution", selection: $cam.useMax) {
+                            Text("Auto").tag(false)
+                            Text("Maximum · up to \(cam.maximum)").tag(true)
+                        }
+                    } else {
+                        Text(raw ? "RAW dimensions depend on this lens." : "Manual exposure prioritizes shutter speed and ISO.")
+                    }
+                }
+                if !cam.lastDimensions.isEmpty {
+                    Section("Last capture") { Text(cam.lastDimensions) }
+                }
+                if macro { Text("Automatic focus stack · Ultra Wide") }
+                if studio { Text("Frame averaging · Main") }
+                if cam.video { Text("Video · \(cam.maximum)") }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(captureInfo).font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+                }
+                .padding(.horizontal, 13).frame(minHeight: 44).instrument(true)
+            }
+            .accessibilityLabel("Capture settings, \(captureInfo)")
+            Menu {
+                Toggle(isOn: $grid) { Label("Grid", systemImage: "grid") }
+                Toggle(isOn: $level) { Label("Horizon level", systemImage: "level") }
+                if cam.hasRecovery { Button("Retry save") { cam.retrySave() } }
+                if !stacking && !cam.video {
+                    if !raw && !cam.manualExposure {
                         Picker("Flash", selection: $flash) {
                             ForEach(cam.flashes, id: \.self) { Text($0) }
-                        }.disabled(format.contains("RAW"))
-                        Picker("Timer", selection: $delay) {
-                            ForEach([0, 3, 10], id: \.self) { Text($0 == 0 ? "Off" : "\($0) s") }
                         }
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .frame(width: 44, height: 44)
-                            .foregroundStyle(delay != 0 || (flash != "Off" && !format.contains("RAW")) ? Color.yellow : .white)
-                    }.accessibilityLabel("Flash and timer")
+                    }
+                    Picker("Timer", selection: $delay) {
+                        ForEach([0, 3, 10], id: \.self) { Text($0 == 0 ? "Off" : "\($0) s") }
+                    }
                 }
+                if !stacking { Button("Reset camera controls", action: resetControls) }
+            } label: {
+                Image(systemName: cam.hasRecovery ? "exclamationmark.icloud" : "slider.horizontal.3").font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(delay > 0 || (flash != "Off" && !raw && !cam.manualExposure) ? Color.signal : .white)
+                    .frame(width: 44, height: 44).instrument(true)
             }
-            Button { grid.toggle() } label: {
-                Image(systemName: "grid")
-                    .frame(width: 44, height: 44)
-                    .foregroundStyle(grid ? Color.yellow : .white)
-            }
-            .accessibilityLabel("Composition grid")
-            .accessibilityValue(grid ? "On" : "Off")
+            .accessibilityLabel(cam.hasRecovery ? "Camera options, unsaved capture" : "Camera options")
         }
+        .foregroundStyle(.white)
         .disabled(frozen)
-        .font(.subheadline)
-        .minimumScaleFactor(0.72)
+        .minimumScaleFactor(0.65)
         .lineLimit(1)
     }
 
+    private func resetControls() {
+        if let selected { change(selected, video: cam.video) }
+    }
+
     private var optics: some View {
-        HStack(spacing: 4) {
-            ForEach(cam.lenses, id: \.uniqueID) { d in
-                let chosen = d.uniqueID == cam.selected
-                Button { change(d, video: cam.video) } label: {
-                    Text(label(d)).font(.caption.bold())
-                        .frame(minWidth: 44, minHeight: 34)
-                        .padding(.horizontal, 4)
-                        .foregroundStyle(chosen ? Color.black : .white)
-                        .background(chosen ? Color.yellow : .clear, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+        HStack(spacing: 0) {
+            ForEach(cam.lenses.filter { $0.position == .back }, id: \.uniqueID) { lens in
+                let active = lens.uniqueID == cam.selected
+                Button { change(lens, video: cam.video) } label: {
+                    Text(label(lens)).font(.system(size: 14, weight: .bold)).monospacedDigit()
+                        .foregroundStyle(active ? Color.signal : .white)
+                        .frame(width: 48, height: 36)
+                        .background(active ? Color.black.opacity(0.60) : .clear, in: Capsule())
+                        .frame(height: 44).contentShape(Rectangle())
                 }
-                .accessibilityLabel(d.localizedName)
-                .accessibilityAddTraits(chosen ? .isSelected : [])
+                .accessibilityLabel(lens.localizedName)
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 5)
-        .background(.black.opacity(0.72), in: Capsule())
+        .padding(.horizontal, 4).instrument()
         .disabled(frozen)
     }
 
-    private var mode: String { macro ? "Auto Macro" : cam.video ? "Video" : "Photo" }
+    private var mode: String {
+        if studio { return "Studio" }
+        if macro { return "Macro" }
+        return cam.video ? "Video" : "Photo"
+    }
 
-    private var modes: some View {
-        HStack(spacing: 0) {
-            ForEach(["Photo", "Auto Macro", "Video"], id: \.self) { item in
+    private func modes(vertical: Bool) -> some View {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+        return layout {
+            ForEach(["Macro", "Photo", "Studio", "Video"], id: \.self) { item in
                 let active = mode == item
                 Button {
                     guard !active else { return }
-                    if item == "Auto Macro" {
+                    if item == "Macro" {
                         if let ultra { change(ultra, autoMacro: true) }
+                    } else if item == "Studio" {
+                        if let mainLens { change(mainLens, studio: true) }
                     } else if let lens = (macro ? (mainLens ?? selected) : selected) {
                         change(lens, video: item == "Video")
                     }
                 } label: {
-                    Text(item)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(active ? Color.yellow : .white)
+                    Text(item.uppercased())
+                        .font(.system(size: 12, weight: .bold)).tracking(0.8)
+                        .foregroundStyle(active ? Color.black : .white)
                         .lineLimit(1).minimumScaleFactor(0.75)
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                        .background(active ? Color.yellow.opacity(0.14) : .clear, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                        .frame(width: vertical ? 74 : 79, height: 36)
+                        .background {
+                            if active {
+                                Capsule().fill(Color.signal).matchedGeometryEffect(id: "mode", in: selection)
+                            }
+                        }
+                        .frame(height: 44).contentShape(Rectangle())
                 }
+                .accessibilityLabel(item == "Macro" ? "Automatic macro" : item)
                 .accessibilityAddTraits(active ? .isSelected : [])
-                .disabled((item == "Auto Macro" && ultra == nil) || frozen)
+                .disabled((item == "Macro" && ultra == nil) || (item == "Studio" && mainLens == nil) || frozen)
             }
         }
+        .padding(.horizontal, 4).instrument()
+        .animation(animation, value: mode)
     }
 
-    private func value(_ x: Double) -> String {
+    private func value(_ x: Double, for setting: String) -> String {
         guard x.isFinite else { return "Auto" }
-        switch key {
+        switch setting {
         case "WB": return "\(Int(x.rounded())) K"
         case "ISO": return "\(Int(x.rounded()))"
         case "Time": return x < 0 ? "1/\(Int(pow(2,-x).rounded()))s" : String(format: "%.2fs", pow(2,x))
@@ -251,44 +374,74 @@ struct Finder: View {
         }
     }
 
-    private var controls: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                ForEach(["Zoom", "EV", "ISO", "Time", "WB", "Focus"], id: \.self) { k in
-                    if cam.ranges[k] != nil {
-                        Button {
-                            key = k
-                        } label: {
-                            Text(k)
-                                .foregroundStyle(key == k ? Color.yellow : .secondary)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel(name(k))
-                        .accessibilityAddTraits(key == k ? .isSelected : [])
-                    }
-                }
-                Button("Auto") {
-                    if let selected { change(selected, video: cam.video) }
-                }
-                .frame(minWidth: 44, minHeight: 44)
-                .disabled(frozen)
-                .accessibilityLabel("Reset manual controls")
+    private func readout(_ setting: String) -> String {
+        let automatic = setting == "Time" || setting == "ISO" ? !cam.manualExposure :
+            (setting == "Focus" || setting == "WB") && !adjusted.contains(setting)
+        guard !automatic, let x = cam.values[setting] else { return "Auto" }
+        return value(x, for: setting)
+    }
+
+    private func instrumentButton(_ setting: String) -> some View {
+        let active = key == setting
+        return Button {
+            withAnimation(animation) { key = active ? "" : setting }
+        } label: {
+            VStack(spacing: 3) {
+                Text(setting.uppercased()).tracking(0.6).font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(active ? Color.signal : Color.white.opacity(0.68))
+                Text(readout(setting)).font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(active || adjusted.contains(setting) ? Color.signal : .white)
             }
-            .font(.caption.weight(.semibold))
-            .lineLimit(1).minimumScaleFactor(0.7)
-            if let range = cam.ranges[key], range.lowerBound < range.upperBound {
-                let current = min(range.upperBound, max(range.lowerBound, cam.values[key] ?? range.lowerBound))
-                HStack {
-                    Slider(value: Binding(get: { current }, set: { cam.adjust(key,$0) }), in: range)
-                        .accessibilityLabel(name(key))
-                        .accessibilityValue(value(current))
-                    Text(value(current)).font(.subheadline.monospacedDigit())
-                        .lineLimit(1).minimumScaleFactor(0.7).frame(width: 86)
-                }.padding(.horizontal, 6)
+            .lineLimit(1).minimumScaleFactor(0.58)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(active ? Color.signal.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 16))
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(name(setting)).accessibilityValue(readout(setting))
+        .accessibilityHint(active ? "Hide slider" : "Show slider")
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private var controls: some View {
+        HStack(spacing: 1) {
+            ForEach(["EV", "ISO", "Time", "WB", "Focus", "Zoom"], id: \.self) { k in
+                if let limits = cam.ranges[k], limits.lowerBound < limits.upperBound {
+                    instrumentButton(k)
+                }
             }
         }
+        .padding(.horizontal, 7).padding(.vertical, 4).instrument()
         .disabled(!cam.ready || cam.busy || remaining > 0)
+    }
+
+    private func adjust(_ setting: String, to x: Double) {
+        if setting == "EV" { adjusted.subtract(["ISO", "Time"]) }
+        if setting == "ISO" || setting == "Time" { adjusted.remove("EV") }
+        adjusted.insert(setting)
+        cam.adjust(setting, x)
+    }
+
+    @ViewBuilder private var adjustment: some View {
+        if let range = cam.ranges[key], range.lowerBound < range.upperBound {
+            let setting = key
+            let current = min(range.upperBound, max(range.lowerBound, cam.values[setting] ?? range.lowerBound))
+            HStack(spacing: 6) {
+                Button("Auto", action: resetControls)
+                    .font(.caption.bold()).frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("Reset all controls").disabled(frozen)
+                Slider(value: Binding(get: { current }, set: { adjust(setting, to: $0) }), in: range)
+                    .accessibilityLabel(name(setting))
+                    .accessibilityValue(value(current, for: setting))
+                Text(value(current, for: setting))
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .lineLimit(1).minimumScaleFactor(0.72).frame(width: 76)
+                Button { withAnimation(animation) { key = "" } } label: {
+                    Image(systemName: "checkmark").frame(width: 44, height: 44)
+                }.accessibilityLabel("Close slider")
+            }
+            .padding(.horizontal, 7).instrument()
+            .disabled(!cam.ready || cam.busy || remaining > 0)
+        }
     }
 
     private var macroPanel: some View {
@@ -297,7 +450,7 @@ struct Finder: View {
                 if cam.macroTotal > 0 {
                     HStack(spacing: 5) {
                         ForEach(0..<cam.macroTotal, id: \.self) { index in
-                            Capsule().fill(index < cam.macroStep || cam.macroBlending ? Color.yellow : Color.white.opacity(0.23))
+                            Capsule().fill(index < cam.macroStep || cam.macroBlending ? Color.signal : Color.white.opacity(0.23))
                                 .frame(height: 4)
                         }
                     }.padding(.horizontal, 24).accessibilityHidden(true)
@@ -310,12 +463,13 @@ struct Finder: View {
                         .monospacedDigit().multilineTextAlignment(.center)
                 }
                 if cam.macroTotal > 0 && cam.macroMegapixels > 0 {
-                    Text("\(cam.macroTotal) focus planes  ·  \(cam.macroMegapixels) MP target")
+                    Text("\(cam.macroTotal) \(studio ? "frames" : "focus planes")  ·  \(cam.macroMegapixels) MP target")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else {
-                Text("Center a still subject").font(.headline)
-                Text("Press once and hold steady until blending starts.")
+                Label(studio ? "Frame averaging" : "Auto focus stack", systemImage: studio ? "square.stack.3d.up" : "camera.macro")
+                    .font(.subheadline.bold()).foregroundStyle(Color.signal)
+                Text(studio ? "Use a still subject. Keep the phone steady." : "Press once. Hold still until blending starts.")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
@@ -330,6 +484,9 @@ struct Finder: View {
                 .font(.callout.weight(.medium))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 12).padding(.vertical, 9)
+            if cam.hasRecovery && !cam.busy && !cam.recording {
+                Button("Retry save") { cam.retrySave() }.frame(minHeight: 44)
+            }
             if needsSettings {
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -341,31 +498,54 @@ struct Finder: View {
         .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16))
         .padding(8)
     }
+    private func focus(_ point: CGPoint) {
+        adjusted.remove("Focus")
+        cam.tap(point)
+    }
 
-    private var viewfinder: some View {
-        ZStack {
-            Preview(camera: cam)
-                .allowsHitTesting(!frozen && !macro)
+    private func viewfinder(wide: Bool) -> some View {
+        let ratio: CGFloat = cam.video ? 16.0/9.0 : 4.0/3.0
+        return ZStack {
+            Preview(camera: cam, device: cam.ready ? selected : nil, onFocus: focus)
+                .allowsHitTesting(!frozen && !stacking)
                 .accessibilityLabel("Camera preview")
                 .overlay {
                     CompositionGuides(grid: grid, macro: macro)
-                        .aspectRatio(cam.video ? 9.0/16.0 : 3.0/4.0, contentMode: .fit)
+                        .aspectRatio(wide ? ratio : 1 / ratio, contentMode: .fit)
+                    if level && cam.ready { HorizonGuide().allowsHitTesting(false) }
                 }
                 .clipped()
             if remaining > 0 {
                 Text("\(remaining)").font(.system(size: 86, weight: .thin))
                     .shadow(radius: 8).monospacedDigit()
-            } else if !cam.status.isEmpty && !(macro && cam.busy) {
-                status.frame(maxHeight: .infinity, alignment: cam.ready ? .top : .center)
+            } else if !cam.status.isEmpty && !(stacking && cam.busy) {
+                status.frame(maxHeight: .infinity, alignment: cam.ready && !cam.hasRecovery ? .top : .center)
             } else if let started, cam.recording {
                 Text(started, style: .timer).font(.headline.monospacedDigit())
-                    .padding(.horizontal, 16).padding(.vertical, 6)
+                    .fixedSize().padding(.horizontal, 16).padding(.vertical, 6)
                     .background(.red, in: Capsule())
                     .padding(.top, 10)
                     .frame(maxHeight: .infinity, alignment: .top)
+            } else if !stacking && !cam.video && (delay > 0 || (flash != "Off" && !raw && !cam.manualExposure)) {
+                HStack {
+                    if delay > 0 { Label("\(delay)s", systemImage: "timer") }
+                    if flash != "Off" && !raw && !cam.manualExposure { Label(flash, systemImage: "bolt.fill") }
+                }
+                .font(.caption.bold()).foregroundStyle(Color.signal)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(.black.opacity(0.65), in: Capsule())
+                .padding(.top, 10).frame(maxHeight: .infinity, alignment: .top)
             }
-            if !macro && cam.ready && remaining == 0 {
-                optics.padding(.bottom, 10).frame(maxHeight: .infinity, alignment: .bottom)
+            if !stacking && cam.ready && remaining == 0 && (cam.status.isEmpty || !cam.hasRecovery) {
+                VStack {
+                    Spacer(minLength: 0)
+                    if key.isEmpty {
+                        if selected?.position == .back { optics }
+                    } else {
+                        adjustment.frame(maxWidth: 400).transition(.opacity)
+                    }
+                }
+                .padding(.horizontal, 12).padding(.bottom, 10)
             }
         }.clipped()
     }
@@ -380,7 +560,7 @@ struct Finder: View {
         if cam.canCancelMacro { cam.cancelMacro(); return }
         if remaining > 0 { cancelTimer(); return }
         guard cam.ready && !cam.busy else { return }
-        if macro { cam.automaticMacro(); return }
+        if stacking { cam.automaticMacro(studio: studio); return }
         guard !cam.video && delay > 0 else { cam.shoot(format, flash); return }
         remaining = delay
         timer = Task { @MainActor in
@@ -397,75 +577,103 @@ struct Finder: View {
     }
 
     private var shutterLabel: String {
-        if cam.canCancelMacro { return "Cancel macro capture" }
+        if cam.canCancelMacro { return "Cancel \(mode) capture" }
         if remaining > 0 { return "Cancel timer" }
         if cam.recording { return "Stop recording" }
         if cam.video { return "Start recording" }
+        if studio { return "Capture averaged studio photo" }
         return macro ? "Capture automatic focus stack" : "Take photo"
     }
 
     private var shutter: some View {
         let cancel = cam.canCancelMacro || remaining > 0
+        return Button(action: trigger) {
+            ZStack {
+                Circle().strokeBorder(Color.ivory, lineWidth: 3)
+                if cancel {
+                    Image(systemName: "xmark").font(.title2.weight(.medium))
+                } else if cam.busy && !cam.recording {
+                    ProgressView().tint(.white)
+                } else {
+                    RoundedRectangle(cornerRadius: cam.recording ? 7 : 32)
+                        .fill(cam.video ? Color.red : Color.ivory)
+                        .frame(width: cam.recording ? 32 : 62, height: cam.recording ? 32 : 62)
+                }
+            }
+            .frame(width: 76, height: 76)
+            .contentShape(Circle())
+            .animation(animation, value: cam.recording)
+        }
+        .disabled(!cancel && (!cam.ready || cam.busy))
+        .accessibilityLabel(shutterLabel)
+    }
+
+    private func captureRail(vertical: Bool) -> some View {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
         return ZStack {
-            HStack {
+            layout {
                 Button { lab = true } label: {
                     VStack(spacing: 3) {
-                        Image(systemName: "square.stack.3d.up").font(.title3)
-                        Text("Merge").font(.caption)
-                    }.frame(minWidth: 56, minHeight: 56)
+                        Image(systemName: "square.stack.3d.up").font(.system(size: 19))
+                        Text("Merge").font(.system(size: 10, weight: .medium))
+                    }
+                    .frame(width: 54, height: 54).instrument(true)
                 }
                 .accessibilityLabel("Open Merge Lab")
                 .disabled(cam.busy || cam.recording || remaining > 0)
-                Spacer()
-                if cancel {
-                    Button("Cancel", action: trigger).font(.subheadline.bold()).frame(minHeight: 44)
-                } else if !macro, let opposite = cam.lenses.first(where: {
-                    $0.position != selected?.position && $0.deviceType == .builtInWideAngleCamera
-                }) {
+                Spacer(minLength: 80)
+                if cam.canCancelMacro || remaining > 0 {
+                    Button("Cancel", action: trigger).font(.caption.bold()).frame(width: 54, height: 54)
+                } else if !stacking, let opposite {
                     Button { change(opposite, video: cam.video) } label: {
                         Image(systemName: "arrow.triangle.2.circlepath.camera")
-                            .font(.title2).frame(width: 56, height: 56)
+                            .font(.system(size: 22)).frame(width: 54, height: 54).instrument(true)
                     }.disabled(frozen).accessibilityLabel("Switch front and rear camera")
+                } else {
+                    Color.clear.frame(width: 54, height: 54)
                 }
             }
-            Button(action: trigger) {
-                ZStack {
-                    Circle().stroke(.white, lineWidth: 3)
-                    if cancel {
-                        Image(systemName: "xmark").font(.title2.weight(.medium))
-                    } else if cam.busy && !cam.recording {
-                        ProgressView().tint(.white)
-                    } else {
-                        RoundedRectangle(cornerRadius: cam.recording ? 7 : 32)
-                            .fill(cam.video ? Color.red : .white)
-                            .frame(width: cam.recording ? 32 : 62, height: cam.recording ? 32 : 62)
-                    }
-                }
-                .frame(width: 76, height: 76)
-                .contentShape(Circle())
-            }
-            .disabled(!cancel && (!cam.ready || cam.busy))
-            .accessibilityLabel(shutterLabel)
+            shutter
         }
     }
 
+    @ViewBuilder private var meters: some View {
+        if stacking { macroPanel }
+        else if cam.ready || !cam.ranges.isEmpty { controls }
+    }
+
     var body: some View {
-        VStack(spacing: 4) {
-            bar.padding(.horizontal, 16)
-            viewfinder.frame(maxWidth: .infinity, maxHeight: .infinity)
-            modes.padding(.horizontal, 12)
-            Group {
-                if macro { macroPanel }
-                else { controls }
+        GeometryReader { geo in
+            let wide = geo.size.width > geo.size.height
+            HStack(spacing: 0) {
+                if wide { modes(vertical: true).padding(.trailing, 6) }
+                VStack(spacing: wide ? 0 : 5) {
+                    bar.padding(.horizontal, 14)
+                    viewfinder(wide: wide)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    meters.padding(.horizontal, 10).frame(maxWidth: 480, minHeight: 52)
+                    if !wide {
+                        captureRail(vertical: false).padding(.horizontal, 28).padding(.vertical, 3)
+                        modes(vertical: false)
+                    }
+                }
+                if wide { captureRail(vertical: true).padding(.vertical, 26).padding(.leading, 6) }
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 82)
-            .layoutPriority(1)
-            shutter.padding(.horizontal, 24).padding(.vertical, 6)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
         .background(.black)
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .sensoryFeedback(.selection, trigger: mode)
+        .sensoryFeedback(.selection, trigger: key)
         .sheet(isPresented: $lab) { Lab() }
         .onAppear { if cam.lenses.isEmpty { cam.start() } }
+        .onChange(of: cam.ready) { _, ready in
+            if ready && !cam.video && !stacking && !cam.formats.contains(format) {
+                format = cam.formats.first ?? "JPEG"
+            }
+        }
         .onChange(of: cam.recording) { _, recording in started = recording ? Date() : nil }
         .onChange(of: cam.status) { _, message in
             if !message.isEmpty && !cam.busy {
@@ -504,7 +712,7 @@ struct Lab:View {
                         Text("Mosaic").tag(false); Text("Focus Stack").tag(true)
                     }.pickerStyle(.segmented)
                     if !stack { Stepper(columns == 1 ? "1 column" : "\(columns) columns",value:$columns,in:1...9) }
-                    Text(stack ? "Keep the camera fixed. Choose shots of the same scene with focus moving from near to far." : "Overlap each shot by 25–40%. Select left to right, starting each new row at the left. For a vertical strip use one column.")
+                    Text(stack ? "Keep the camera fixed. Choose shots of the same scene with focus moving from near to far." : "Overlap each shot by 25-40%. Select left to right, starting each new row at the left. For a vertical strip use one column.")
                         .font(.callout).foregroundStyle(.secondary)
                     PhotosPicker(selection:$picks,maxSelectionCount:9,selectionBehavior:.ordered,matching:.images,preferredItemEncoding:.current) {
                         Label(picks.isEmpty ? "Choose frames" : "\(picks.count) frames selected",systemImage:"photo.on.rectangle")
@@ -516,14 +724,16 @@ struct Lab:View {
                 if busy { ProgressView(status) }
                 else if !status.isEmpty { Text(status) }
                 if let result,let preview {
-                    Section("Output") {
+                    Section("Output · Display P3 PNG") {
                         Image(uiImage:preview).resizable().scaledToFit()
                         Text(result.lastPathComponent).font(.caption.monospaced())
                         ShareLink(item:result) { Label("Export PNG",systemImage:"square.and.arrow.up") }
                     }
                 }
             }
-            .navigationTitle("Merge lab")
+            .navigationTitle("Merge Lab")
+            .navigationBarTitleDisplayMode(.inline)
+            .tint(.signal)
             .toolbar { Button("Done"){ dismiss() }.disabled(busy) }
             .interactiveDismissDisabled(busy)
             .onChange(of:picks) { _,_ in clear() }
@@ -538,12 +748,12 @@ struct Lab:View {
             defer { busy = false; for url in urls { try? FileManager.default.removeItem(at:url) } }
             do {
                 for item in picks {
-                    status = "Loading \(urls.count+1) of \(picks.count)…"
+                    status = "Loading \(urls.count+1) of \(picks.count)."
                     guard let data = try await item.loadTransferable(type:Data.self) else { throw Problem("Cannot load frame.") }
                     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                     try data.write(to:url); urls.append(url)
                 }
-                status = "Aligning and blending…"
+                status = "Aligning and blending."
                 let files = urls, count = stack ? 0 : columns
                 let url = try await Task.detached(priority:.userInitiated) { try Merge().run(files,columns:count) }.value
                 guard let src = CGImageSourceCreateWithURL(url as CFURL,nil),
@@ -553,4 +763,3 @@ struct Lab:View {
         }
     }
 }
-

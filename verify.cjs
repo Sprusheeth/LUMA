@@ -24,11 +24,23 @@ const names = type => ofType(type)[0].body.match(/[A-F0-9]{24}/g).map(id=>{
 }).sort()
 const actual = fs.readdirSync('Source').filter(n=>n.endsWith('.swift')).sort()
 assert.deepEqual(names('PBXSourcesBuildPhase'),actual)
-assert.deepEqual(names('PBXResourcesBuildPhase'),['register.js'])
+assert.deepEqual(names('PBXResourcesBuildPhase'),['Assets.xcassets','register.js'])
 for(const key of ['NSCameraUsageDescription','NSPhotoLibraryAddUsageDescription','NSMicrophoneUsageDescription']){
  assert.equal(project.split('INFOPLIST_KEY_'+key+' = "').length,3,'Missing privacy description')
 }
 for (const name of actual) assert(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(read('Source/'+name)),name)
+for (const key of ['CFBundleDisplayName = PHOTERYN','ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon','UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight']) assert.equal(project.split(key).length,3,key)
+for (const name of ['AppIcon.appiconset','BrandMark.imageset']) {
+ const dir='Source/Assets.xcassets/'+name+'/'
+ const file=dir+JSON.parse(read(dir+'Contents.json')).images[0].filename
+ assert(fs.existsSync(file))
+ if (name.startsWith('AppIcon')) {
+  const bytes=fs.readFileSync(file)
+  assert.equal(bytes.readUInt32BE(16),1024)
+  assert.equal(bytes.readUInt32BE(20),1024)
+  assert.equal(bytes[25],2,'Expected RGB without alpha')
+ } else assert(read(file).includes('M150 8 L162 32 L139 40 Z'))
+}
 const context = {}
 vm.runInNewContext(read('Source/register.js'),context)
 for(const name of ['register','registerStack'])assert.equal(typeof context[name],'function')
