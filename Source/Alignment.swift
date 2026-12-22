@@ -46,12 +46,18 @@ extension Merge {
                 // JavaScript estimates offsets from the image center in top-left
                 // image coordinates. Core Image's positive y direction is up.
                 let a = CGFloat(zoom * cos(roll)), b = CGFloat(-zoom * sin(roll))
+                // A focus change alone can move the correlation maximum a
+                // fraction of a pixel. Avoid resampling if even the largest
+                // possible corner displacement is below half a source pixel.
+                let shift = hypot(CGFloat(dx) * rect.width, CGFloat(dy) * rect.height)
+                let corner = hypot(rect.midX,rect.midY) * hypot(a-1,b)
+                if shift + corner < 0.48 { return .identity }
                 let tx = (1 - a) * rect.midX + b * rect.midY + CGFloat(dx) * rect.width
                 let ty = (1 - a) * rect.midY - b * rect.midX - CGFloat(dy) * rect.height
                 return CGAffineTransform(a: a, b: b, c: -b, d: a, tx: tx, ty: ty)
             }
             guard let transform else { continue }
-            aligned.append(image.transformed(by: transform))
+            aligned.append(transform.isIdentity ? image : image.transformed(by: transform))
             // A rotated bounding box includes empty corners. Inset both
             // axes until every corner maps inside the source rectangle.
             let scale = hypot(transform.a, transform.b)

@@ -1,5 +1,6 @@
 import CoreImage
 import Foundation
+import JavaScriptCore
 
 // Exercise the same alignment, orientation, fusion and PNG export as the iPhone app.
 // Two patches retain different fine texture in each exposure. Both share a
@@ -111,6 +112,20 @@ enum MergeTests {
         defer { try? fm.removeItem(at: folder) }
         let js = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("Source/register.js")
         let a = fixture(leftSharp: true), b = fixture(leftSharp: false)
+        // Check the actual JavaScriptCore -> Core Image rotation convention.
+        guard let context = JSContext() else { throw Problem("No JS context") }
+        context.evaluateScript(try String(contentsOf:js,encoding:.utf8))
+        let turn = CGAffineTransform(translationX:a.extent.midX,y:a.extent.midY)
+            .rotated(by:.pi/180).translatedBy(x:-a.extent.midX,y:-a.extent.midY)
+        let tilted = a.clampedToExtent().transformed(by:turn).cropped(to:a.extent)
+        let pair = try engine.alignStack([a,tilted],js:context)
+        let reference = try engine.plane(pair[0],360,270)
+        let aligned = try engine.plane(pair[1],360,270)
+        var difference = 0
+        for i in reference.indices { difference += abs(Int(reference[i])-Int(aligned[i])) }
+        let mae = Double(difference)/Double(reference.count)
+        print("One degree corrected grayscale MAE",mae)
+        guard mae < 2.5 else { throw Problem("Rotated fixture residual \(mae)") }
         let urls = try [a,b].enumerated().map { index, frame -> URL in
             let url = folder.appendingPathComponent("\(index).png")
             try engine.ci.writePNGRepresentation(of: frame, to: url, format: .RGBA8, colorSpace: rgb)
@@ -127,7 +142,9 @@ enum MergeTests {
             let high = try energy(left ? a : b, left: left)
             let actual = try energy(result, left: left)
             print("Left patch \(left), soft \(low), stacked \(actual), sharp \(high)")
-            precondition(high > low + 4 && actual > low + 0.45 * (high - low), "Missing detail")
+            guard high > low + 4 && actual >= 0.95 * high else {
+                throw Problem("Detail regression in left=\(left), stacked \(actual), source \(high)")
+            }
         }
         // A repeated out-of-focus region should not overwhelm the single sharp plane.
         let repeated = try engine.fuse([a] + Array(repeating:b,count:6))
