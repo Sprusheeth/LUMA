@@ -125,7 +125,10 @@ function registerStack(a,b,w,h,prior) {
     }
     if(n.every((count,q)=>count>=50 && same[q]>.32*count)){
       const zero=correlation(0,0,1,0)
-      if(zero>=.58 && zero>=best[3]-.025)best=[0,0,1,zero,0]
+      // Bilinear interpolation can raise global correlation just by
+      // smoothing out focused stripes. Trust distributed pixel agreement
+      // over that biased improvement, retaining the normal validity gates.
+      if(zero>=.58)best=[0,0,1,zero,0]
     }
   }
   let good=0

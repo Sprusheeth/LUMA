@@ -57,6 +57,9 @@ extension Merge {
                 return CGAffineTransform(a: a, b: b, c: -b, d: a, tx: tx, ty: ty)
             }
             guard let transform else { continue }
+            #if os(macOS)
+            FileHandle.standardError.write(Data("Estimated transform \(transform)\n".utf8))
+            #endif
             aligned.append(transform.isIdentity ? image : image.transformed(by: transform))
             // A rotated bounding box includes empty corners. Inset both
             // axes until every corner maps inside the source rectangle.

@@ -112,6 +112,9 @@ enum MergeTests {
         defer { try? fm.removeItem(at: folder) }
         let js = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("Source/register.js")
         let a = fixture(leftSharp: true), b = fixture(leftSharp: false)
+        let direct = try engine.fuse([a,b])
+        let localEnergy = try energy(direct,left:false)
+        FileHandle.standardError.write(Data("Before alignment, right patch energy \(localEnergy)\n".utf8))
         // Check the actual JavaScriptCore -> Core Image rotation convention.
         guard let context = JSContext() else { throw Problem("No JS context") }
         context.evaluateScript(try String(contentsOf:js,encoding:.utf8))
