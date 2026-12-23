@@ -81,12 +81,6 @@ private enum CaptureStore {
         }
         return pending.first
     }
-    static func removeConfirmed(_ url:URL) {
-        if url.pathExtension == "png" {
-            try? FileManager.default.removeItem(at:url.deletingPathExtension().appendingPathExtension("jpg"))
-        }
-        try? FileManager.default.removeItem(at:url)
-    }
     static func dimensions(_ source:CGImageSource?) -> String {
         guard let source,
               let p = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
@@ -291,8 +285,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             case .failure(let error):
                 self.finish(error.localizedDescription)
             case .success(let url):
-                self.notice("Saving stack to Photos.")
-                self.submit(url,report:report,reason:reason)
+                self.notice(self.captureMode + " · saving to Photos")
+                self.submit(url,burst:true,report:report,reason:reason)
             }
         }
         let recent = focusTapTime.map { ProcessInfo.processInfo.systemUptime - $0 < 6 } ?? false
@@ -749,24 +743,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             } catch {
                 // Even if local staging fails, try importing the original bytes directly.
             }
-            guard !shot.proxy, !requested.contains("RAW"), detailEnabled, staged != nil else {
-                submit(staged, bytes:shot.data, proxy:shot.proxy)
-                return
-            }
-            CaptureCheckpoint.mark(captureMode + " · Detail")
-            notice("Developing Detail…")
-            let original = staged
-            DispatchQueue.global(qos:.userInitiated).async { [self] in
-                let result = autoreleasepool { Result { try Merge().developPhoto(shot.data) } }
-                queue.async { [self] in
-                    switch result {
-                    case .success(let url): submit(original,bytes:shot.data,companion:url)
-                    case .failure(let error): submit(original,bytes:shot.data,missed:true,reason:error.localizedDescription)
-                    }
-                }
-            }
+            notice(captureMode + " · saving original to Photos")
+            submit(staged, bytes:shot.data, proxy:shot.proxy)
         }
     }
+
     func fileOutput(_ output:AVCaptureFileOutput,didStartRecordingTo fileURL:URL,from connections:[AVCaptureConnection]) {
         DispatchQueue.main.async { self.recording = true; self.busy = false }
     }
@@ -786,7 +767,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func retrySave() {
         guard !busy, !recording, hasRecovery else { return }
         busy = true
-        status = "Retrying save."
+        status = "Saving an earlier capture to Photos…"
         PHPhotoLibrary.requestAuthorization(for:.addOnly) { [self] state in
             guard state == .authorized || state == .limited else {
                 finish("Enable Photos access in Settings."); return
@@ -802,27 +783,92 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         }
     }
-    private func submit(_ url:URL?, bytes:Data? = nil, proxy:Bool = false, companion:URL? = nil,
-                        missed:Bool = false, retry:Bool = false, report:StackReport? = nil, reason:String? = nil) {
+    // Only reached after PhotoKit confirms the original. The second transaction
+    // never resubmits it, even when decoding, export or the PNG import fails.
+    private func saveDetail(_ bytes:Data, entry:CaptureEntry, suffix:String) {
+        let mode = entry.mode
+        let confirmation = mode + " original saved to Photos"
+        notice(confirmation + " · developing Detail…")
+        CaptureCheckpoint.mark(mode + " · original saved, rendering Detail")
+        DispatchQueue.global(qos:.userInitiated).async { [self] in
+            do {
+                let rendered = try autoreleasepool { try Merge().developPhoto(bytes) }
+                let pending: URL
+                do {
+                    let target = CaptureStore.directory.appendingPathComponent(entry.id.uuidString + "-Detail.png")
+                    try FileManager.default.moveItem(at:rendered,to:target)
+                    pending = target
+                } catch {
+                    // Still try PhotoKit if staging space is unavailable.
+                    pending = rendered
+                }
+                CaptureCheckpoint.mark(mode + " · original saved, importing Detail")
+                PHPhotoLibrary.shared().performChanges({
+                    let options = PHAssetResourceCreationOptions()
+                    options.originalFilename = entry.stem + "-Detail.png"
+                    PHAssetCreationRequest.forAsset().addResource(with:.photo,fileURL:pending,options:options)
+                }) { [self] ok,error in
+                    guard ok else {
+                        let staged = pending.deletingLastPathComponent().path == CaptureStore.directory.path
+                        if !staged { try? FileManager.default.removeItem(at:pending) }
+                        finish(confirmation + (staged ? " · Detail pending, retry save" : " · Detail save failed")
+                               + (error.map { " · " + $0.localizedDescription } ?? ""))
+                        return
+                    }
+                    CaptureCheckpoint.mark(mode + " · Detail saved, building Gallery preview")
+                    let combined = CaptureEntry(id:entry.id,date:entry.date,mode:mode,
+                        note:entry.note + " + Detail PNG",size:entry.size,version:entry.version)
+                    let preview = self.detachConfirmed(pending) ?? pending
+                    defer { try? FileManager.default.removeItem(at:preview) }
+                    var message = mode + " · original + Detail saved to Photos" + suffix
+                    do {
+                        try autoreleasepool {
+                            if CaptureEntry.enabled && FileManager.default.fileExists(atPath:entry.path(".jpg").path) {
+                                try FileManager.default.moveItem(at:entry.path(".jpg"),to:entry.path("-original.jpg"))
+                            }
+                            try combined.record(result:preview,original:nil)
+                        }
+                    } catch { message += " · Gallery incomplete" }
+                    DispatchQueue.main.async { self.lastCapture = mode + " · " + combined.note }
+                    finish(message)
+                }
+            } catch {
+                finish(confirmation + " · Detail unavailable · " + error.localizedDescription + suffix)
+            }
+        }
+    }
+
+    private func detachConfirmed(_ file:URL?) -> URL? {
+        guard let file else { return nil }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension(file.pathExtension)
+        do { try FileManager.default.moveItem(at:file,to:tmp); return tmp }
+        catch { return file }
+    }
+
+    private func submit(_ url:URL?, bytes:Data? = nil, proxy:Bool = false, burst:Bool = false,
+                        retry:Bool = false, report:StackReport? = nil, reason:String? = nil) {
         let isMovie = url?.pathExtension == "mov"
         let pixels: String
         if proxy || isMovie { pixels = "" }
         else if let bytes { pixels = CaptureStore.dimensions(CGImageSourceCreateWithData(bytes as CFData,nil)) }
         else if let url { pixels = CaptureStore.dimensions(CGImageSourceCreateWithURL(url as CFURL,nil)) }
         else { finish("Missing capture."); return }
-        let stack = url?.pathExtension == "png"
-        let original = stack ? url?.deletingPathExtension().appendingPathExtension("jpg") : nil
+        let stack = (burst || retry) && url?.pathExtension == "png"
+        let original = stack && url?.lastPathComponent.hasSuffix("-Detail.png") != true ? url?.deletingPathExtension().appendingPathExtension("jpg") : nil
         let keepOriginal = UserDefaults.standard.object(forKey:"photeryn.keepAnchor") as? Bool ?? true
         let source = keepOriginal ? original.flatMap { FileManager.default.fileExists(atPath:$0.path) ? $0 : nil } : nil
-        let fallback = url?.pathExtension == "jpg"
-        let kind = isMovie ? "Video" : (retry ? "Recovered" : captureMode)
+        let route = SaveRoute.resolve(retry:retry,proxy:proxy,movie:isMovie,burst:burst,
+                                      fallback:url?.pathExtension == "jpg")
+        let develop = route.needsDetail(enabled:detailEnabled,raw:requested.contains("RAW"))
+        let kind = retry ? "Recovered" : (isMovie ? "Video" : captureMode)
         let note: String
         if isMovie { note = "Video" }
-        else if retry { note = "Retry save" }
-        else if fallback { note = "Merge skipped · original JPEG" }
+        else if retry { note = url?.lastPathComponent.hasSuffix("-Detail.png") == true ? "Recovered Detail PNG" : "Recovered earlier capture" }
+        else if route == .firstFrame { note = "First frame only · original JPEG" }
         else if stack { note = (detailEnabled ? "Detail" : "Neutral") + " · P3 PNG" + (source == nil ? "" : " + first JPEG") }
         else if proxy { note = requested + " · final size in Photos" }
-        else { note = requested + (companion != nil ? " + Detail PNG" : (missed ? " · original only" : "")) }
+        else { note = requested + " · original" }
         let details = note + (reason.map { "\n" + $0 } ?? "") + (report.map { "\n" + $0.note } ?? "")
         let entry = CaptureEntry(id:UUID(),date:Date(),mode:kind,note:details,size:pixels,version:CaptureEntry.buildLabel)
         let ext = bytes.flatMap { CGImageSourceCreateWithData($0 as CFData,nil) }
@@ -844,37 +890,35 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             } else if let url {
                 request.addResource(with:isMovie ? .video : .photo,fileURL:url,options:options("." + url.pathExtension))
             }
-            if let companion {
-                PHAssetCreationRequest.forAsset().addResource(with:.photo,fileURL:companion,options:options("-Detail.png"))
-            }
         }) { [self] ok,error in
-            defer { if let companion { try? FileManager.default.removeItem(at:companion) } }
             if ok {
+                let message = route.success(mode:kind,includesAnchor:source != nil)
+                if !isMovie { CaptureCheckpoint.mark(kind + " · saved to Photos, building Gallery preview") }
+                // Remove confirmed files from the retry list before optional decoding.
+                let first = self.detachConfirmed(source)
+                let saved = self.detachConfirmed(url)
+                defer {
+                    for file in [first,saved].compactMap({ $0 }) { try? FileManager.default.removeItem(at:file) }
+                }
+                if stack, source == nil, let original { try? FileManager.default.removeItem(at:original) }
+                var suffix = pixels.isEmpty ? "" : " · \(pixels)"
+                do {
+                    try autoreleasepool {
+                        try entry.record(result:isMovie || proxy ? nil : saved,original:first)
+                    }
+                } catch { suffix += " · Gallery incomplete" }
                 DispatchQueue.main.async {
                     self.lastDimensions = pixels
                     self.lastCapture = kind + " · " + note
                 }
-                if !isMovie { CaptureCheckpoint.mark(kind + " · saved to Photos, building Gallery preview") }
-                var suffix = pixels.isEmpty ? "" : " · \(pixels)"
-                do {
-                    try autoreleasepool {
-                        try entry.record(result:isMovie || proxy ? nil : (companion ?? url),
-                                         original:companion == nil ? source : url)
-                    }
-                } catch { suffix += " · History incomplete" }
-                if let url { CaptureStore.removeConfirmed(url) }
-                let message: String
-                if proxy { message = "Saved · Photos is processing" }
-                else if fallback { message = "Merge skipped. Saved first frame" }
-                else if missed { message = "Detail skipped. Saved original" }
-                else if companion != nil { message = "Saved Detail + original" }
-                else { message = source == nil ? "Saved to Photos" : "Saved stack + original" }
-                finish(message + (reason.map { " · " + $0 } ?? "") + (report.map { " · " + $0.summary } ?? "") + suffix)
-            } else if companion != nil {
-                // PhotoKit batches are atomic. Retry the unmodified original alone.
-                queue.async { self.submit(url,bytes:bytes,missed:true,reason:"Photos could not import the Detail pair.") }
+                if develop, let bytes {
+                    self.saveDetail(bytes, entry:entry, suffix:suffix)
+                } else {
+                    finish(message + (reason.map { " · " + $0 } ?? "") + (report.map { " · " + $0.summary } ?? "") + suffix)
+                }
             } else if let url, url.deletingLastPathComponent().path == CaptureStore.directory.path {
-                finish(proxy ? "Proxy pending. Retry now before processing files expire." : "Save failed. Local copy available to retry.")
+                let problem = error.map { " · " + $0.localizedDescription + " (\(($0 as NSError).code))" } ?? ""
+                finish(kind + (proxy ? " · proxy pending, retry now" : " · Photos save failed. Local copy pending") + problem)
             } else { finish(error?.localizedDescription ?? "Could not save this capture.") }
         }
     }

@@ -80,3 +80,30 @@ struct StackReport {
         return lines.joined(separator:"\n")
     }
 }
+
+enum SaveRoute: Equatable {
+    case single, proxy, movie, composite, firstFrame, recovery
+
+    static func resolve(retry: Bool, proxy: Bool, movie: Bool, burst: Bool, fallback: Bool) -> Self {
+        if retry { return .recovery }
+        if movie { return .movie }
+        if proxy { return .proxy }
+        if burst { return fallback ? .firstFrame : .composite }
+        return .single
+    }
+
+    func success(mode: String, includesAnchor: Bool) -> String {
+        switch self {
+        case .recovery: return "Earlier capture saved to Photos"
+        case .movie: return "Video saved to Photos"
+        case .proxy: return mode + " sent to Photos for processing"
+        case .single: return mode + " original saved to Photos"
+        case .firstFrame: return mode + " · first frame saved to Photos only"
+        case .composite: return mode + (includesAnchor ? " + original saved to Photos" : " saved to Photos")
+        }
+    }
+
+    func needsDetail(enabled: Bool, raw: Bool) -> Bool {
+        self == .single && enabled && !raw
+    }
+}

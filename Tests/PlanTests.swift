@@ -3,6 +3,23 @@ import Foundation
 @main
 enum PlanTests {
     static func main() {
+        for retry in [true,false] {
+            for burst in [true,false] {
+                for fallback in [true,false] {
+                    let route = SaveRoute.resolve(retry:retry,proxy:false,movie:false,burst:burst,fallback:fallback)
+                    if retry { precondition(route == .recovery) }
+                    else if burst { precondition(route == (fallback ? .firstFrame : .composite)) }
+                    else { precondition(route == .single) }
+                    precondition(route.needsDetail(enabled:true,raw:false) == (!retry && !burst))
+                    precondition(!route.needsDetail(enabled:false,raw:false))
+                    precondition(!route.needsDetail(enabled:true,raw:true))
+                    let message = route.success(mode:"Photo",includesAnchor:false)
+                    precondition(message.contains("first frame") == (!retry && burst && fallback))
+                }
+            }
+        }
+        precondition(SaveRoute.resolve(retry:false,proxy:true,movie:false,burst:false,fallback:false) == .proxy)
+        precondition(SaveRoute.resolve(retry:false,proxy:false,movie:true,burst:false,fallback:false) == .movie)
         let policies: [(Double, Float, String, Bool)] = [
             (1.0/120, Float(250), "Off", true), (1.0/119, 100, "Off", false),
             (1.0/240, 251, "Off", false), (1.0/240, 80, "On", false),

@@ -393,7 +393,7 @@ struct Finder: View {
                 Button { openTools(1) } label: { Label("Merge Lab",systemImage:"square.stack.3d.up") }
                 Toggle(isOn: $grid) { Label("Grid", systemImage: "grid") }
                 Toggle(isOn: $level) { Label("Horizon level", systemImage: "level") }
-                if cam.hasRecovery { Button("Retry save") { cam.retrySave() } }
+                if cam.hasRecovery { Button("Retry earlier capture") { cam.retrySave() } }
                 if stacking { Toggle("Save first JPEG too", isOn: $keepAnchor) }
                 if !cam.video {
                     if !stacking && !raw && !cam.manualExposure && cam.torchLevel == 0 {
@@ -679,7 +679,7 @@ struct Finder: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 12).padding(.vertical, 9)
             if cam.hasRecovery && !cam.busy && !cam.recording {
-                Button("Retry pending save") { cam.retrySave() }.frame(minHeight: 44)
+                Button("Retry earlier capture") { cam.retrySave() }.frame(minHeight: 44)
             }
             if needsSettings {
                 Button("Open Settings") {
@@ -717,7 +717,7 @@ struct Finder: View {
                     Text("\(remaining)").font(.system(size: 86, weight: .thin))
                         .shadow(radius: 8).monospacedDigit()
                 } else if !cam.status.isEmpty && !(stacking && cam.busy) {
-                    status.frame(maxHeight: .infinity, alignment: cam.ready && !cam.hasRecovery ? .top : .center)
+                    status.frame(maxHeight: .infinity, alignment: cam.ready ? .top : .center)
                 } else if let started, cam.recording {
                     Text(started, style: .timer).font(.headline.monospacedDigit())
                         .fixedSize().padding(.horizontal, 16).padding(.vertical, 6)
@@ -735,7 +735,7 @@ struct Finder: View {
                     .padding(.top, 10).frame(maxHeight: .infinity, alignment: .top)
                 }
             }.padding(.top,wide ? 44 : 0)
-            if (!stacking || macro) && cam.ready && !cam.busy && remaining == 0 && (cam.status.isEmpty || !cam.hasRecovery) {
+            if (!stacking || macro) && cam.ready && !cam.busy && remaining == 0 {
                 VStack {
                     Spacer(minLength: 0)
                     if key.isEmpty {
@@ -1012,6 +1012,9 @@ private struct Review: View {
                             Text("Result").tag(false)
                         }.pickerStyle(.segmented)
                     }
+                } else if FileManager.default.fileExists(atPath:item.path("-original.jpg").path) {
+                    HistoryPreview(url:item.path("-original.jpg"),side:1600).frame(maxWidth:.infinity)
+                    Text("Original preview · open Photos for the result").font(.footnote)
                 } else { Label("View the saved file in Photos",systemImage:"photo.on.rectangle") }
                 VStack(alignment:.leading,spacing:12) {
                     Text("CAPTURE REPORT").font(.caption.bold()).tracking(1.2).foregroundStyle(Color.signal)
