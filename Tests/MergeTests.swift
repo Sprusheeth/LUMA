@@ -1,4 +1,5 @@
 import CoreImage
+import Metal
 import Foundation
 import JavaScriptCore
 
@@ -194,6 +195,17 @@ enum MergeTests {
         let js = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("Source/register.js")
         let a = fixture(leftSharp: true), b = fixture(leftSharp: false)
         let direct = try engine.fuse([a,b])
+        if MTLCreateSystemDefaultDevice() != nil {
+            for studio in [true,false] {
+                let inputs = [a,b,a]
+                let gpu = try engine.metalFuse(inputs.count,a.extent,studio) { inputs[$0] }
+                let cpu = try engine.fuse(inputs,studio:studio)
+                let p = try engine.plane(gpu.image,384,288)
+                let q = try engine.plane(cpu,384,288)
+                let error = zip(p,q).reduce(0) { $0 + abs(Int($1.0)-Int($1.1)) }
+                precondition(Double(error)/Double(p.count) < 1, "GPU parity failed")
+            }
+        } else { print("No Metal device on runner. GPU parity pending.") }
         let localEnergy = try energy(direct,left:false)
         FileHandle.standardError.write(Data("Before alignment, right patch energy \(localEnergy)\n".utf8))
         // Check the actual JavaScriptCore -> Core Image rotation convention.
@@ -215,6 +227,14 @@ enum MergeTests {
             try engine.ci.writePNGRepresentation(of: frame, to: url, format: .RGBA8, colorSpace: rgb)
             return url
         }
+        let full = try engine.run(urls, columns:0, scriptURL:js, fullFrame:true)
+        defer { try? fm.removeItem(at:full) }
+        guard let master = CIImage(contentsOf:full), master.extent == a.extent else { throw Problem("Lost full frame") }
+        let black = CIImage(color:.black).cropped(to:CGRect(x:0,y:0,width:128,height:128))
+        let white = CIImage(color:.white).cropped(to:CGRect(x:0,y:0,width:192,height:192))
+        let restored = engine.restoreBorders(black,crop:CGRect(x:32,y:32,width:128,height:128),reference:white)
+        let mask = try engine.plane(restored,192,192)
+        precondition(mask[0] > 250 && mask[96*192+96] < 5 && mask[192*192-1] > 250)
         let start = Date()
         var alignedIndices = [Int]()
         let output = try engine.run(urls, columns: 0, scriptURL: js, positions:[0.50,0.54],

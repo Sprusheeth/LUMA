@@ -1,4 +1,11 @@
-# PHOTERYN 0.7 device checklist
+# PHOTERYN 0.8 device checklist
+
+- Open Gate on both rear lenses. Check every guide in both orientations, switch from zoomed Photo and verify native zoom, capture and confirm full borders against a grid. Check manual and RAW paths separately.
+- Compare full-frame on/off using a numbered frame around an angled crest. Check sharp middle, single edges, no dark wedges and consistent exposure.
+- Repeat Studio at 4/8/12 with static dial, moving hand and warm/cool lighting. Check notes and saved originals. Confirm interruption, recovery and thermal fallback.
+- Test Metal off and on with identical input fixtures where possible. Check reported backend, effective contributors, strip boundaries, orientation and memory in Instruments. Run the macOS merge tests on a Metal Mac if CI lacks a device. Measure end-to-end time separately from fusion.
+- Compare saturated reds and gold against unenhanced originals. Check detail, clipping and halos with equal-size exports.
+
 
 Use a standard iPhone 17. Record the build SHA, iOS version, lens, actual dimensions, lighting, thermal state and repeat count. These checks still require a device.
 

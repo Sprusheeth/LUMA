@@ -1,10 +1,18 @@
-# PHOTERYN 0.7
+# PHOTERYN 0.8
 
 Light. Preserved.
 
 An iPhone camera for photographs, automatic stacking, imported image merges and video. The baseline device is the standard iPhone 17. Build with Xcode 26 or newer. The project and signing identifier retain their historic Luma names for upgrade compatibility.
 
-## Build 8
+## Build 9
+
+Open Gate requests the largest eligible processed image on the selected physical rear lens at native zoom. Choose a guide beside the shutter. The guide never crops the original. Manual ISO/time uses speed priority and RAW uses the offered sensor format. These paths have their own resolution limits. Check Gallery for actual dimensions and reported exposure. A guide is an aid, not a guarantee of preview-to-still optical alignment.
+
+Camera stacks preserve the reference canvas by default and feather the registered area into the original edges before development. Only the overlap benefits from fusion. Imported stacks retain the overlap crop. Studio supports 4, 8 or 12 fixed-focus exposures. Prefer 4 for motion. Longer bursts need more time and storage.
+
+Metal fusion is opt-in under Settings. It runs the weighted accumulation in shared GPU buffers with FP32 sums, keeping 28 bytes per overlap pixel plus output, decoding and strip buffers. Input rendering still uses Core Image bitmaps. If resources or shader execution fail the CPU disk backend retries. Effective contributors is the spatial sample mean of squared weight sums divided by the sum of squared weights. It describes weight distribution, not measured noise reduction or focus coverage. Compare the backend and elapsed fusion time in the capture report. Retain the default CPU backend until device comparisons pass.
+
+## Build 8 background
 
 The viewfinder groups exposure controls, modes and the shutter separately. Tap the brand mark for Settings. Macro defaults to Quality. Handheld Macro requests Balanced to test the tradeoff between drift and processing quality. A marked sweep or a recently locked focus tap skips the autofocus restart. Focus, exposure and white balance still settle before capture.
 

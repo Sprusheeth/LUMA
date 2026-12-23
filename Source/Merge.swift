@@ -2,6 +2,8 @@ import CoreImage
 import ImageIO
 import JavaScriptCore
 import Foundation
+import Metal
+import os
 
 struct Problem: LocalizedError {
     let message: String
@@ -64,8 +66,18 @@ struct Merge {
                 "inputMaxComponents":CIVector(x:1,y:1,z:1,w:1)])
         let sharp = lifted.clampedToExtent().applyingFilter("CISharpenLuminance",
             parameters:[kCIInputSharpnessKey:0.42]).cropped(to:bounds)
+        // Fade sharpening as any P3 component approaches white. Protect
+        // saturated threads and specular reflections without shifting hue.
+        let headroom = peak.applyingFilter("CIColorPolynomial",parameters:[
+            "inputRedCoefficients":CIVector(x:5,y:-5,z:0,w:0),
+            "inputGreenCoefficients":CIVector(x:5,y:-5,z:0,w:0),
+            "inputBlueCoefficients":CIVector(x:5,y:-5,z:0,w:0)])
+            .applyingFilter("CIColorClamp")
+        let protected = texture.applyingFilter("CIBlendWithMask", parameters:[
+            kCIInputBackgroundImageKey:CIImage(color:.black).cropped(to:bounds),
+            kCIInputMaskImageKey:headroom])
         let detailed = sharp.applyingFilter("CIBlendWithMask",parameters:[
-            kCIInputBackgroundImageKey:lifted, kCIInputMaskImageKey:texture]).cropped(to:bounds)
+            kCIInputBackgroundImageKey:lifted, kCIInputMaskImageKey:protected]).cropped(to:bounds)
         guard studio else { return detailed }
 
         // Studio gets a second, broader contrast band after temporal averaging.
@@ -92,6 +104,8 @@ struct Merge {
 
     func run(_ urls: [URL], columns: Int, scriptURL: URL? = nil, studio: Bool = false,
              enhance: Bool = false, positions: [Float]? = nil,
+             fullFrame: Bool = false, metal: Bool = false,
+             onReport: (String) -> Void = { _ in },
              onAligned: ([Int]) -> Void = { _ in }) throws -> URL {
         guard !studio || columns == 0 else { throw Problem("Studio needs a single, fixed composition.") }
         guard urls.count >= 2, columns >= 0, columns <= urls.count,
@@ -112,7 +126,7 @@ struct Merge {
             guard let im = CIImage(contentsOf: url,options: [.applyOrientationProperty: true]),
                   im.extent.width >= 128, im.extent.height >= 128,
                   im.extent.width <= inputLimit.width, im.extent.height <= inputLimit.height else {
-                throw Problem("Use images at least 128 pixels per side within this device’s rendering limits.")
+                throw Problem("Use images at least 128 pixels per side within this device's rendering limits.")
             }
             return im.transformed(by: .init(translationX: -im.extent.minX,y: -im.extent.minY))
         }
@@ -120,12 +134,28 @@ struct Merge {
             let plan = try registration(count:urls.count, js:js, positions:positions) { try open(urls[$0]) }
             onAligned(plan.frames.map { $0.index })
             ci.clearCaches()
-            let fused = try accumulate(frameCount:plan.frames.count, extent:CGRect(origin:.zero,size:plan.crop.size),
-                                       studio:studio) { index in
+            let bounds = CGRect(origin:.zero,size:plan.crop.size)
+            func slice(_ index: Int) throws -> CIImage {
                 let next = plan.frames[index]
                 return plan.apply(try open(urls[next.index]), transform:next.transform)
             }
-            let result = enhance ? try develop(fused, studio:studio) : fused
+            let count = plan.frames.count
+            let start = Date()
+            var engine = metal ? "CPU fallback" : "CPU"
+            let fused: CIImage
+            if metal, let fast = try? metalFuse(count, bounds, studio, slice) {
+                fused = fast.image
+                engine = fast.note
+            } else {
+                try Task.checkCancellation()
+                fused = try accumulate(frameCount:count, extent:bounds, studio:studio, load:slice)
+            }
+            let original = try open(urls[0])
+            let canvas = fullFrame ? restoreBorders(fused, crop:plan.crop, reference:original) : fused
+            let percent = 100 * bounds.width * bounds.height / (original.extent.width * original.extent.height)
+            onReport(engine + String(format:" · %.1f s fusion · %.1f%% overlap",Date().timeIntervalSince(start),Double(percent))
+                     + (fullFrame ? "\nFull frame · reference edges" : "\nOverlap crop"))
+            let result = enhance ? try develop(canvas, studio:studio) : canvas
             return try export(result, bounds:result.extent)
         }
         let images = try urls.map(open)
@@ -186,7 +216,7 @@ struct Merge {
             let limit = CGSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
             #endif
             guard !bounds.isEmpty, bounds.width <= limit.width, bounds.height <= limit.height else {
-                throw Problem("This mosaic exceeds the device’s rendering dimensions.")
+                throw Problem("This mosaic exceeds the device's rendering dimensions.")
             }
             do {
                 var tile = next
@@ -207,6 +237,19 @@ struct Merge {
     // Difference of Gaussians suppresses pixel noise and low-frequency shading.
     // Blur the absolute response over a neighborhood so adjacent pixels agree.
     // Compute on the full image graph before asking Core Image for each strip.
+    // Place registered pixels back into the original canvas before development.
+    func restoreBorders(_ fused: CIImage, crop: CGRect, reference: CIImage) -> CIImage {
+        let moved = fused.transformed(by: .init(translationX:crop.minX,y:crop.minY))
+        let radius = min(32, min(crop.width,crop.height) / 6)
+        let white = CIImage(color:.white).cropped(to:crop.insetBy(dx:radius,dy:radius))
+        let mask = white.composited(over:CIImage(color:.black))
+            .applyingGaussianBlur(sigma:Double(radius)/3).cropped(to:crop)
+            .composited(over:CIImage(color:.black)).cropped(to:reference.extent)
+        return moved.clampedToExtent().applyingFilter("CIBlendWithMask",parameters:[
+            kCIInputMaskImageKey:mask,kCIInputBackgroundImageKey:reference
+        ]).cropped(to:reference.extent)
+    }
+
     private func focusMap(_ image: CIImage) -> CIImage {
         let luminance = image.clampedToExtent()
             .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
@@ -433,5 +476,145 @@ struct Merge {
             try? FileManager.default.removeItem(at: url)
             throw error
         }
+    }
+}
+
+
+// Optional streaming Metal backend. Hold the persistent state in chunks so
+// no single allocation needs to span the entire image. Commit one band at a
+// time before reusing its shared input buffers. The disk path stays available.
+extension Merge {
+    private static let program = """
+    #include <metal_stdlib>
+    using namespace metal;
+    inline float gate(float x,float lo,float hi) { return 1.0f-smoothstep(lo,hi,x); }
+    inline float distanceRGB(uchar4 a,uchar4 b) {
+        float3 d=abs(float3(a.xyz)-float3(b.xyz));
+        return max(d.x,max(d.y,d.z));
+    }
+    kernel void combine(device ushort4 *rgb [[buffer(0)]],
+        device const uchar4 *score [[buffer(1)]], device const uchar4 *mean [[buffer(2)]],
+        device uchar4 *base [[buffer(3)]], device uchar4 *point [[buffer(4)]],
+        device float4 *sum [[buffer(5)]], constant uint4 &cfg [[buffer(6)]],
+        device float *squares [[buffer(7)]], uint p [[thread_position_in_grid]]) {
+        if(p>=cfg.x) return;
+        ushort4 c=rgb[p];
+        uchar4 s=score[p], m=mean[p];
+        bool first=cfg.y==0, studio=cfg.w!=0;
+        uchar4 ref=studio?s:uchar4(uchar3(c.xyz / ushort(256)),s.x);
+        if(first){ base[p]=m; point[p]=ref; }
+        uchar4 old=first?ref:point[p];
+        float delta=first?0.0f:distanceRGB(m,base[p]);
+        float diff=distanceRGB(ref,old);
+        float w;
+        if(studio) {
+            w=gate(max(delta,diff),12,40);
+        } else {
+            float d=max(8.0f,float(s.x))/64.0f;
+            float cube=d*d*d;
+            float agreement=1.0f-gate(float(s.x)-float(old.w),5,20)*(1.0f-gate(diff,18,72));
+            w=cube*cube*gate(delta,28,88)*agreement;
+        }
+        float4 total=(first?float4(0.0f):sum[p])+float4(float3(c.xyz),1.0f)*w;
+        float q=(first?0.0f:squares[p])+w*w;
+        if(cfg.y+1==cfg.z) {
+            rgb[p]=ushort4(ushort3(clamp(floor(total.xyz/total.w+0.5f),0.0f,65535.0f)),65535);
+            squares[p]=total.w*total.w/q;
+        } else { sum[p]=total; squares[p]=q; }
+    }
+    """
+    static let accelerator: (MTLDevice, MTLComputePipelineState)? = {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = try? device.makeLibrary(source: program, options:nil),
+              let kernel = library.makeFunction(name:"combine"),
+              let pipeline = try? device.makeComputePipelineState(function:kernel) else { return nil }
+        return (device,pipeline)
+    }()
+
+    func metalFuse(_ count:Int, _ rect:CGRect, _ studio:Bool, _ load:(Int) throws -> CIImage)
+        throws -> (image:CIImage, note:String) {
+        let failure = Problem("Metal unavailable for this merge.")
+        guard let (gpu, pipeline) = Self.accelerator, let queue = gpu.makeCommandQueue(),
+              let space = CGColorSpace(name: CGColorSpace.linearDisplayP3),
+              count >= 2, rect.origin == .zero, rect == rect.integral, !rect.isEmpty,
+              rect.width * rect.height < CGFloat(Int.max / 100) else { throw failure }
+        let w = Int(rect.width), h = Int(rect.height)
+        #if os(iOS)
+        guard UInt64(os_proc_available_memory()) > UInt64( w*h*64 + 256_000_000) else { throw failure }
+        #endif
+        let rows = max(1, 524288 / w)
+        func buffer(_ bytes:Int) throws -> MTLBuffer {
+            guard bytes <= gpu.maxBufferLength,
+                  let b = gpu.makeBuffer(length:bytes,options:.storageModeShared) else { throw failure }
+            return b
+        }
+        let bandSize = min(rows,h)*w
+        let color = try buffer(bandSize*8), score = try buffer(bandSize*4), mean = try buffer(bandSize*4)
+        var state = [[MTLBuffer]]()
+        for y in stride(from:0,to:h,by:rows) {
+            let n = w*min(rows,h-y)
+            state.append([try buffer(n*4),try buffer(n*4),try buffer(n*16),try buffer(n*4)])
+        }
+        var pixels = Data(count:w*h*8)
+        var samples = 0, effective = 0.0
+        let sigma:Double = studio ? 4 : min(28,max(12,Double(max(w,h))*0.005))
+        // Use a single row-order probe. Rebuild output bands in the same
+        // bitmap convention as CIImage(bitmapData:).
+        let test = CIImage(color:.white).cropped(to:CGRect(x:0,y:0,width:1,height:1))
+            .composited(over:CIImage(color:.black))
+        ci.render(test,toBitmap:color.contents(),rowBytes:8,bounds:CGRect(x:0,y:0,width:1,height:2),
+                  format:.RGBA16,colorSpace:space)
+        let bottomFirst = color.contents().load(as:UInt16.self) > 32000
+        let probe = CIImage(bitmapData:Data(bytes:color.contents(),count:16),bytesPerRow:8,
+                            size:CGSize(width:1,height:2),format:.RGBA16,colorSpace:space)
+        ci.render(probe,toBitmap:color.contents(),rowBytes:8,bounds:CGRect(x:0,y:0,width:1,height:1),
+                  format:.RGBA16,colorSpace:space)
+        let flip = color.contents().load(as:UInt16.self) < 32768
+        for i in 0..<count {
+            try autoreleasepool {
+                let frame = try load(i)
+                guard frame.extent == rect else { throw failure }
+                let map = studio ? frame : focusMap(frame)
+                let blur = frame.clampedToExtent().applyingGaussianBlur(sigma:sigma).cropped(to:rect)
+                for (j,y) in stride(from:0,to:h,by:rows).enumerated() {
+                    try Task.checkCancellation()
+                    let rh = min(rows,h-y), n = w*rh
+                    let area = CGRect(x:0,y:y,width:w,height:rh)
+                    ci.render(frame,toBitmap:color.contents(),rowBytes:w*8,bounds:area,format:.RGBA16,colorSpace:space)
+                    ci.render(map,toBitmap:score.contents(),rowBytes:w*4,bounds:area,format:.RGBA8,colorSpace:display)
+                    ci.render(blur,toBitmap:mean.contents(),rowBytes:w*4,bounds:area,format:.RGBA8,colorSpace:display)
+                    guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { throw failure }
+                    enc.setComputePipelineState(pipeline)
+                    for (slot,b) in ([color,score,mean]+Array(state[j].prefix(3))).enumerated() {
+                        enc.setBuffer(b,offset:0,index:slot)
+                    }
+                    var args = SIMD4<UInt32>(UInt32(n),UInt32(i),UInt32(count),studio ? 1 : 0)
+                    enc.setBytes(&args,length:16,index:6)
+                    enc.setBuffer(state[j][3],offset:0,index:7)
+                    let t = pipeline.threadExecutionWidth
+                    enc.dispatchThreadgroups(MTLSize(width:(n+t-1)/t,height:1,depth:1),
+                                             threadsPerThreadgroup:MTLSize(width:t,height:1,depth:1))
+                    enc.endEncoding()
+                    cmd.commit()
+                    cmd.waitUntilCompleted()
+                    guard cmd.status == .completed else { throw failure }
+                    if i == count-1 {
+                        let offset = (bottomFirst ? y : h-y-rh)*w*8
+                        pixels.withUnsafeMutableBytes { (ptr:UnsafeMutableRawBufferPointer) in
+                            ptr.baseAddress!.advanced(by:offset).copyMemory(from:color.contents(),byteCount:n*8)
+                        }
+                        let weights = state[j][3].contents().assumingMemoryBound(to:Float.self)
+                        for k in stride(from:0,to:n,by:257) {
+                            effective += Double(weights[k])
+                            samples += 1
+                        }
+                    }
+                }
+            }
+            ci.clearCaches()
+        }
+        let output = CIImage(bitmapData:pixels,bytesPerRow:w*8,size:rect.size,format:.RGBA16,colorSpace:space)
+        let note = String(format:"Metal · %.2f effective contributors",effective/Double(max(1,samples)))
+        return (flip ? output.oriented(.downMirrored) : output,note)
     }
 }

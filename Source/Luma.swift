@@ -155,7 +155,45 @@ private struct CompositionGuides: View {
     }
 }
 
+private enum GateGuide: String, CaseIterable {
+    case native = "4:3", square = "1:1", printFrame = "3:2", portrait = "5:4", wide = "16:9", cinema = "2.39:1"
+    var ratio: CGFloat {
+        switch self {
+        case .native: return 4/3
+        case .square: return 1
+        case .printFrame: return 1.5
+        case .portrait: return 1.25
+        case .wide: return 16/9
+        case .cinema: return 2.39
+        }
+    }
+}
+
+private struct GateOverlay: View {
+    let guide: GateGuide
+    let grid: Bool
+    var body: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let aspect = size.width > size.height ? guide.ratio : 1 / guide.ratio
+            let w = min(size.width, size.height * aspect)
+            let h = w / aspect
+            ZStack {
+                Path { p in
+                    p.addRect(CGRect(origin:.zero,size:size))
+                    p.addRect(CGRect(x:(size.width-w)/2,y:(size.height-h)/2,width:w,height:h))
+                }.fill(.black.opacity(0.53),style:FillStyle(eoFill:true))
+                CompositionGuides(grid:grid,macro:false)
+                    .frame(width:w,height:h)
+                    .overlay { Rectangle().strokeBorder(.white.opacity(0.7),lineWidth:0.8) }
+            }.frame(width:size.width,height:size.height)
+        }.allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
 struct Finder: View {
+    @State private var gate = false
+    @AppStorage("photeryn.guide") private var guide = GateGuide.native
     @StateObject private var cam = Camera()
     @Environment(\.scenePhase) private var scenePhase
     @State private var macro = false
@@ -199,7 +237,8 @@ struct Finder: View {
         PHPhotoLibrary.authorizationStatus(for: .addOnly) == .denied
     }
 
-    private func change(_ device: AVCaptureDevice, video: Bool = false, autoMacro: Bool = false, studio: Bool = false) {
+    private func change(_ device: AVCaptureDevice, video: Bool = false, autoMacro: Bool = false, studio: Bool = false, openGate: Bool = false) {
+        gate = openGate
         macro = autoMacro
         self.studio = studio
         flash = "Off"
@@ -227,6 +266,7 @@ struct Finder: View {
     }
     private var animation: Animation? { reduceMotion ? nil : .snappy(duration: 0.24) }
     private var captureInfo: String {
+        if gate && !cam.video { return guide.rawValue + " · " + (raw ? "RAW" : (cam.manualExposure ? "M" : "MAX")) }
         if studio { return "AVG  ·  PNG" }
         if macro && stack { return "STACK  ·  PNG" }
         if cam.video { return cam.maximum }
@@ -310,11 +350,18 @@ struct Finder: View {
             }
             Menu {
                 if cam.video { movieSettings }
+                if gate && !cam.video {
+                    Picker("Framing guide",selection:$guide) {
+                        ForEach(GateGuide.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Text("Guides only. Saves the full delivered image at native zoom.")
+                }
                 if !stacking && !cam.video {
                     Picker("Format", selection: $format) {
                         ForEach(cam.formats, id: \.self) { Text($0) }
                     }
-                    if !raw && !cam.manualExposure {
+                    if gate && !raw && !cam.manualExposure { Text("Maximum · up to \(cam.maximum)") }
+                    else if !raw && !cam.manualExposure {
                         Picker("Photo resolution", selection: $cam.resolution) {
                             Text("Auto by light").tag("Auto")
                             Text("Balanced").tag("Balanced")
@@ -392,7 +439,7 @@ struct Finder: View {
         HStack(spacing: 0) {
             ForEach(cam.lenses.filter { $0.position == .back }, id: \.uniqueID) { lens in
                 let active = lens.uniqueID == cam.selected
-                Button { change(lens, video: cam.video) } label: {
+                Button { change(lens, video: cam.video, openGate:gate) } label: {
                     Text(label(lens)).font(.system(size: 14, weight: .bold)).monospacedDigit()
                         .foregroundStyle(active ? Color.signal : .white)
                         .frame(width: 48, height: 36)
@@ -410,34 +457,35 @@ struct Finder: View {
     private var mode: String {
         if studio { return "Studio" }
         if macro { return "Macro" }
-        return cam.video ? "Video" : "Photo"
+        return cam.video ? "Video" : (gate ? "Open Gate" : "Photo")
     }
 
     private func modes(vertical: Bool) -> some View {
         let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         return layout {
-            ForEach(["Macro", "Photo", "Studio", "Video"], id: \.self) { item in
+            ForEach(["Macro", "Photo", "Open Gate", "Studio", "Video"], id: \.self) { item in
                 let active = mode == item
                 Button {
                     guard !active else { return }
                     if item == "Macro" {
                         if let ultra { change(ultra, autoMacro: true) }
+                    } else if item == "Open Gate" {
+                        if let lens = selected?.position == .back ? selected : mainLens { change(lens,openGate:true) }
                     } else if item == "Studio" {
                         if let mainLens { change(mainLens, studio: true) }
                     } else if let lens = (macro ? (mainLens ?? selected) : selected) {
                         change(lens, video: item == "Video")
                     }
                 } label: {
-                    Text(item.uppercased())
-                        .font(.system(size: 11, weight: .bold)).tracking(1.0)
-                        .foregroundStyle(active ? Color.signal : Color.white.opacity(0.7))
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .overlay(alignment: .bottom) {
+                    Text(item)
+                        .font(.system(size:13,weight:active ? .semibold : .medium))
+                        .foregroundStyle(active ? Color.black : Color.white.opacity(0.85))
+                        .lineLimit(1).minimumScaleFactor(0.68)
+                        .frame(maxWidth:.infinity,minHeight:44)
+                        .background {
                             if active {
-                                Capsule().fill(Color.signal).frame(width: 16, height: 3)
-                                    .matchedGeometryEffect(id: "mode", in: selection)
-                                    .padding(.bottom, 4)
+                                Capsule().fill(Color.signal)
+                                    .matchedGeometryEffect(id:"mode",in:selection).padding(3)
                             }
                         }
                         .contentShape(Rectangle())
@@ -447,7 +495,9 @@ struct Finder: View {
                 .disabled((item == "Macro" && ultra?.isFocusModeSupported(.continuousAutoFocus) != true) || (item == "Studio" && mainLens == nil) || frozen)
             }
         }
-        .frame(maxWidth: vertical ? 72 : 400)
+        .padding(2)
+        .background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:25,style:.continuous))
+        .frame(maxWidth: vertical ? 78 : 440)
         .animation(animation, value: mode)
     }
 
@@ -503,7 +553,7 @@ struct Finder: View {
     private var controls: some View {
         HStack(spacing: 1) {
             ForEach(["EV", "ISO", "Time", "WB", "Focus", "Zoom"], id: \.self) { k in
-                if let limits = cam.ranges[k], limits.lowerBound < limits.upperBound {
+                if !(gate && k == "Zoom"), let limits = cam.ranges[k], limits.lowerBound < limits.upperBound {
                     instrumentButton(k)
                 }
             }
@@ -654,7 +704,10 @@ struct Finder: View {
                 .allowsHitTesting(!frozen)
                 .accessibilityLabel("Camera preview")
                 .overlay {
-                    CompositionGuides(grid: grid, macro: macro)
+                    Group {
+                        if gate && !cam.video { GateOverlay(guide:guide,grid:grid) }
+                        else { CompositionGuides(grid:grid,macro:macro) }
+                    }
                         .aspectRatio(wide ? ratio : 1 / ratio, contentMode: .fit)
                     if level && cam.ready { HorizonGuide().allowsHitTesting(false) }
                 }
@@ -722,7 +775,7 @@ struct Finder: View {
 
     private func expose() {
         if stacking { cam.automaticMacro(studio: studio) }
-        else { cam.shoot(format,flash,macro:macro) }
+        else { cam.shoot(format,flash,macro:macro,gate:gate ? guide.rawValue : nil) }
     }
 
     private func cancelTimer() {
@@ -804,6 +857,14 @@ struct Finder: View {
                 Spacer(minLength: 80)
                 if cam.canCancelMacro || remaining > 0 {
                     Button("Cancel", action: trigger).font(.caption.bold()).frame(width: 54, height: 54)
+                } else if gate {
+                    Menu {
+                        Picker("Guide only · full image saved",selection:$guide) {
+                            ForEach(GateGuide.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+                        }
+                    } label: {
+                        Image(systemName:"aspectratio").font(.title2).frame(width:54,height:54).instrument(true)
+                    }.disabled(frozen).accessibilityLabel("Framing guide, \(guide.rawValue)")
                 } else if !stacking && !macro, let opposite {
                     Button { change(opposite, video: cam.video) } label: {
                         Image(systemName: "arrow.triangle.2.circlepath.camera")
@@ -829,7 +890,7 @@ struct Finder: View {
         meters
             .padding(.horizontal,6)
             .frame(maxWidth:480,minHeight:48)
-            .background(Color(white:0.085),in:RoundedRectangle(cornerRadius:15,style:.continuous))
+            .background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:15,style:.continuous))
             .overlay {
                 RoundedRectangle(cornerRadius:15,style:.continuous)
                     .strokeBorder(.white.opacity(0.095),lineWidth:0.7)
@@ -1020,6 +1081,9 @@ private struct Gallery: View {
 private struct CameraSettings: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var camera: Camera
+    @AppStorage("photeryn.fullFrame") private var fullFrame = true
+    @AppStorage("photeryn.metal") private var metal = false
+    @AppStorage("photeryn.studioCount") private var studioCount = 4
     @AppStorage("photeryn.handheld") private var handheld = false
     @AppStorage("photeryn.detail") private var detail = true
     @AppStorage("photeryn.history") private var history = true
@@ -1049,6 +1113,16 @@ private struct CameraSettings: View {
                     Toggle("Detail processing",isOn:$detail)
                 } header: { Text("Image quality") } footer: {
                     Text("Detail lifts shadows and enhances texture. Photo and Macro Single save the original plus a 16-bit SDR PNG for JPEG or HEIF. RAW stays untouched. Turn Detail off to allow deferred delivery. Maximum requests the largest eligible size.")
+                }
+                Section {
+                    Toggle("Keep full frame",isOn:$fullFrame)
+                    Text("Studio exposures")
+                    Picker("Studio exposures",selection:$studioCount) {
+                        ForEach([4,8,12],id:\.self) { Text("\($0)").tag($0) }
+                    }.pickerStyle(.segmented)
+                    Toggle("Metal fusion · Beta",isOn:$metal)
+                } header: { Label("Studio & Macro Stack",systemImage:"square.stack.3d.up") } footer: {
+                    Text("Keep full frame restores edges from the first photo. Studio takes 4, 8 or 12 exposures, reduced to 3 in Low Power Mode or serious heat. Longer bursts suit still subjects. Metal uses more memory and falls back to CPU when unavailable.")
                 }
                 Section {
                     Toggle("Handheld Macro",isOn:$handheld)

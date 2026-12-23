@@ -61,9 +61,11 @@ struct StackReport {
     let aligned: [Int]
     let studio: Bool
     let balanced: Bool
+    var processing = ""
     var summary: String { "\(aligned.count)/\(targets.count) aligned" }
     var note: String {
         var lines = [summary + (balanced ? " · Balanced" : " · Quality")]
+        if !processing.isEmpty { lines.append(processing) }
         let used = aligned.compactMap { targets.indices.contains($0) ? targets[$0] : nil }
         if !studio, let low = targets.min(), let high = targets.max(),
            let first = used.min(), let last = used.max() {

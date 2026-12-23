@@ -135,6 +135,17 @@ struct CaptureEntry: Codable, Identifiable {
     }
 }
 
+private func exposureNote(_ data:Data) -> String {
+    guard let src = CGImageSourceCreateWithData(data as CFData,nil),
+          let props = CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [String:Any],
+          let exif = props[kCGImagePropertyExifDictionary as String] as? [String:Any],
+          let time = (exif[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue,
+          let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first,
+          time.isFinite, time > 0 else { return "" }
+    let shutter = time < 0.5 ? String(format:"1/%.0f s",1/time) : String(format:"%.2f s",time)
+    return "ISO \(iso.intValue) · " + shutter
+}
+
 private var detailEnabled: Bool {
     UserDefaults.standard.object(forKey:"photeryn.detail") as? Bool ?? true
 }
@@ -581,7 +592,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let angle = rotation.videoRotationAngleForHorizonLevelCapture
         if c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
     }
-    func shoot(_ format:String,_ flash:String, macro:Bool = false) {
+    func shoot(_ format:String,_ flash:String, macro:Bool = false, gate:String? = nil) {
         guard ready, !busy else { return }
         busy = true
         status = ""
@@ -620,8 +631,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     return
                 }
                 let settings: AVCapturePhotoSettings
-                captureMode = macro ? "Macro Single" : "Photo"
+                captureMode = gate != nil ? "Open Gate" : (macro ? "Macro Single" : "Photo")
                 requested = format + " / " + lens.localizedName
+                if let gate {
+                    guard abs(lens.videoZoomFactor - 1) < 0.001 else {
+                        finish("Return to native zoom for Open Gate."); return
+                    }
+                    requested += " · " + gate + " guide · uncropped"
+                }
                 if format.contains("RAW") {
                     guard let t = rawType, photo.availableRawPhotoPixelFormatTypes.contains(t) else {
                         finish("RAW unavailable on this camera."); return
@@ -641,10 +658,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                         settings.photoQualityPrioritization = .speed
                     } else {
                         settings.photoQualityPrioritization = .quality
-                        let high = policy == "Maximum" || (policy == "Auto" &&
+                        let high = gate != nil || policy == "Maximum" || (policy == "Auto" &&
                             CapturePolicy.preferDetail(seconds:lens.exposureDuration.seconds, iso:lens.iso, flash:flash))
                         let size = dimensions(for:lens,maxDetail:high)
-                        requested += " / " + policy + " / requested \(size.width) x \(size.height)"
+                        requested += " / " + (gate == nil ? policy : "Maximum") + " / requested \(size.width) x \(size.height)"
                         if size.width > 0, size.height > 0 { settings.maxPhotoDimensions = size }
                         let mode: AVCaptureDevice.FlashMode = flash == "On" ? .on : (flash == "Auto" ? .auto : .off)
                         if lens.torchMode != .on, photo.supportedFlashModes.contains(mode) { settings.flashMode = mode }
@@ -691,6 +708,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 finish((error ?? processingError)?.localizedDescription ?? "Capture failed."); return
             }
             pendingPhoto = nil
+            if !shot.proxy {
+                let metadata = exposureNote(shot.data)
+                if !metadata.isEmpty { requested += "\n" + metadata }
+            }
             var staged: URL?
             do {
                 let url = try CaptureStore.newURL(shot.proxy ? "proxy" : "photo")
@@ -920,7 +941,9 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
             let process = ProcessInfo.processInfo
             let constrained = process.isLowPowerModeEnabled || process.thermalState == .serious
             if studio {
-                positions = Array(repeating:lens.lensPosition,count:constrained ? 3 : 4)
+                let requested = UserDefaults.standard.integer(forKey:"photeryn.studioCount")
+                let count = [4,8,12].contains(requested) ? requested : 4
+                positions = Array(repeating:lens.lensPosition,count:constrained ? 3 : count)
             } else if let bracket {
                 positions = bracket
             } else {
@@ -1012,10 +1035,21 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         progress?(0, inputs.count, true, studio ? "Averaging exposures." : "Blending focus stack.")
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             var accepted = [Int]()
+            var diagnostics = ""
+            let exposures = inputs.compactMap { url -> String? in
+                guard let data = try? Data(contentsOf:url,options:.mappedIfSafe) else { return nil }
+                let value = exposureNote(data)
+                return value.isEmpty ? nil : value
+            }
+            let prefs = UserDefaults.standard
+            let full = prefs.object(forKey:"photeryn.fullFrame") as? Bool ?? true
+            let metal = prefs.bool(forKey:"photeryn.metal")
             let result = autoreleasepool {
                 Result<URL,Error> {
                     let composite = try Merge().run(inputs, columns:0, studio:self.studio,
                                                     enhance:detailEnabled, positions:self.studio ? nil : targets,
+                                                    fullFrame:full, metal:metal,
+                                                    onReport:{ diagnostics = $0 },
                                                     onAligned:{ accepted = $0 })
                     defer { try? FileManager.default.removeItem(at:composite) }
                     let staged = anchor.deletingPathExtension().appendingPathExtension("png")
@@ -1024,10 +1058,14 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
                 }
             }
             cleanup()
-            let indices = accepted
+            if let first = exposures.first {
+                diagnostics += "\nFirst reported · " + first
+                if Set(exposures).count > 1 { diagnostics += "\nExposure varied across burst" }
+            }
+            let indices = accepted, summary = diagnostics
             queue.async { [self] in
                 if case .success = result {
-                    report = StackReport(targets:targets, aligned:indices, studio:studio, balanced:balanced)
+                    report = StackReport(targets:targets, aligned:indices, studio:studio, balanced:balanced, processing:summary)
                 }
                 if case .failure = result, FileManager.default.fileExists(atPath:anchor.path) {
                     done?(.success(anchor))
