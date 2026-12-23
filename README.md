@@ -1,8 +1,16 @@
-# PHOTERYN 0.6
+# PHOTERYN 0.7
 
 Light. Preserved.
 
 An iPhone camera for photographs, automatic stacking, imported image merges and video. The baseline device is the standard iPhone 17. Build with Xcode 26 or newer. The project and signing identifier retain their historic Luma names for upgrade compatibility.
+
+## Build 8
+
+The viewfinder groups exposure controls, modes and the shutter separately. Tap the brand mark for Settings. Macro defaults to Quality. Handheld Macro requests Balanced to test the tradeoff between drift and processing quality. A marked sweep or a recently locked focus tap skips the autofocus restart. Focus, exposure and white balance still settle before capture.
+
+Auto uses 0.04 lens-position increments. Five planes span 0.16 of normalized travel, seven span 0.24. These positions are device-specific. Dim light at 1/20 s or slower, ISO 1600 or above, low power or thermal pressure can shorten the sweep. Gallery reports successful stack matches and retained target range. Aligned frames can contribute differently across the image. A saved first frame alone means no composite was exported.
+
+When a macro frame fails direct alignment, the nearest direct match on its side of the sweep can serve as a reference. A second low-frequency check against the anchor must agree. Macro uses a broader colour comparison and suppresses displaced edges at similar focus. Studio retains its tight motion check, with stronger shadow metering and local contrast when Detail is on. These settings still require real-device evaluation.
 
 ## Gallery and Settings
 

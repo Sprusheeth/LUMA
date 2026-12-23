@@ -37,14 +37,15 @@ struct Merge {
     // Map shadows in linear light. Blend by the brightest channel so a gold
     // surface or coloured highlight keeps its hue. Black stays black. For peak
     // x the gain is 1 + (2^ev - 1)(1-x)^3, with unit gain at white.
-    func develop(_ image: CIImage) throws -> CIImage {
+    func develop(_ image: CIImage, studio: Bool = false) throws -> CIImage {
         let bounds = image.extent
         let sample = try plane(image,128,96).sorted()
         let median = Double(sample[sample.count / 2])
-        let low = Double(sample[sample.count / 5])
+        // The darker subject may occupy only a small part of a bright scene.
+        let low = Double(sample[sample.count / (studio ? 10 : 5)])
         let dark = min(1, max(0, (146 - median) / 100))
         let shadows = min(1, max(0, (72 - low) / 56))
-        let ev = 0.10 + 0.85 * dark + 0.32 * shadows
+        let ev = 0.10 + 0.85 * dark + (studio ? 0.54 : 0.32) * shadows
         let peak = image.applyingFilter("CIMaximumComponent")
         let curve = CIVector(x:1, y:-3, z:3, w:-1)
         let mask = peak.applyingFilter("CIColorPolynomial", parameters: [
@@ -63,8 +64,22 @@ struct Merge {
                 "inputMaxComponents":CIVector(x:1,y:1,z:1,w:1)])
         let sharp = lifted.clampedToExtent().applyingFilter("CISharpenLuminance",
             parameters:[kCIInputSharpnessKey:0.42]).cropped(to:bounds)
-        return sharp.applyingFilter("CIBlendWithMask",parameters:[
+        let detailed = sharp.applyingFilter("CIBlendWithMask",parameters:[
             kCIInputBackgroundImageKey:lifted, kCIInputMaskImageKey:texture]).cropped(to:bounds)
+        guard studio else { return detailed }
+
+        // Studio gets a second, broader contrast band after temporal averaging.
+        // Gate it with texture and peak-channel headroom so smooth backgrounds
+        // and mirror-like highlights keep the ordinary Detail rendering.
+        let radius = min(24, max(5, max(bounds.width,bounds.height) * 0.003))
+        let amount = 0.22 - 0.08 * dark
+        let clarity = detailed.clampedToExtent().applyingFilter("CIUnsharpMask",
+            parameters:[kCIInputRadiusKey:radius, kCIInputIntensityKey:amount]).cropped(to:bounds)
+        let unlit = CIImage(color:.black).cropped(to:bounds)
+        let localMask = texture.applyingFilter("CIBlendWithMask",parameters:[
+            kCIInputBackgroundImageKey:unlit, kCIInputMaskImageKey:mask])
+        return clarity.applyingFilter("CIBlendWithMask",parameters:[
+            kCIInputBackgroundImageKey:detailed, kCIInputMaskImageKey:localMask]).cropped(to:bounds)
     }
 
     func developPhoto(_ bytes: Data) throws -> URL {
@@ -76,7 +91,8 @@ struct Merge {
     }
 
     func run(_ urls: [URL], columns: Int, scriptURL: URL? = nil, studio: Bool = false,
-             enhance: Bool = false) throws -> URL {
+             enhance: Bool = false, positions: [Float]? = nil,
+             onAligned: ([Int]) -> Void = { _ in }) throws -> URL {
         guard !studio || columns == 0 else { throw Problem("Studio needs a single, fixed composition.") }
         guard urls.count >= 2, columns >= 0, columns <= urls.count,
               columns == 0 || urls.count.isMultiple(of: columns) else {
@@ -101,14 +117,15 @@ struct Merge {
             return im.transformed(by: .init(translationX: -im.extent.minX,y: -im.extent.minY))
         }
         if columns == 0 {
-            let plan = try registration(count:urls.count, js:js) { try open(urls[$0]) }
+            let plan = try registration(count:urls.count, js:js, positions:positions) { try open(urls[$0]) }
+            onAligned(plan.frames.map { $0.index })
             ci.clearCaches()
             let fused = try accumulate(frameCount:plan.frames.count, extent:CGRect(origin:.zero,size:plan.crop.size),
                                        studio:studio) { index in
                 let next = plan.frames[index]
                 return plan.apply(try open(urls[next.index]), transform:next.transform)
             }
-            let result = enhance ? try develop(fused) : fused
+            let result = enhance ? try develop(fused, studio:studio) : fused
             return try export(result, bounds:result.extent)
         }
         let images = try urls.map(open)
@@ -199,22 +216,25 @@ struct Merge {
             .applyingGaussianBlur(sigma: 3.5).cropped(to: image.extent)
     }
 
-    // Score bytes are gamma-encoded contrast. A small floor lets flat regions
-    // average across frames, and a steeper response keeps many slightly soft planes from drowning
-    // out one crisp plane. Studio ignores this table.
+    // Sixth-power focus weights keep a decisive advantage for sharp detail,
+    // with a softer handoff between similarly focused surfaces than d^12.
     private static let weights: [Float] = (0...255).map { score in
         let d = Float(max(8, score)) / 64
-        let fourth = d * d * d * d
-        return fourth * fourth * fourth
+        let cube = d * d * d
+        return cube * cube
     }
-    // Compare low-frequency colour to the first, in-focus reference. Fine
-    // texture can change with focus. A large local shift in mean colour is
-    // likelier to be movement, occlusion or parallax. These thresholds are
-    // deliberately conservative and need tuning on real iPhone sequences.
-    private static let confidence: [Float] = (0...255).map { delta in
-        let t = min(1, max(0, Float(delta - 12) / 28))
-        return 1 - t * t * (3 - 2 * t)
+    private static func falloff(_ start: Int, _ end: Int) -> [Float] {
+        (0...255).map { delta in
+            let t = min(1, max(0, Float(delta - start) / Float(end - start)))
+            return 1 - t * t * (3 - 2 * t)
+        }
     }
+    // Studio compares both point and neighbourhood colour at fixed focus.
+    // Macro expects fine colour to change as a blurred edge comes into focus.
+    private static let confidence = falloff(12,40)
+    private static let macroCoarse = falloff(28,88)
+    private static let macroPoint = falloff(18,72)
+    private static let similarFocus = falloff(5,20)
 
     func fuse(_ frames: [CIImage], studio: Bool = false) throws -> CIImage {
         guard let first = frames.first else { throw Problem("Missing reference image.") }
@@ -256,6 +276,8 @@ struct Merge {
         // Studio keeps focus fixed. A sharpness score would reward noise.
         // Compare both point colour and local average against the anchor.
         let weights = Self.weights, confidence = Self.confidence
+        let coarseGate = Self.macroCoarse, pointGate = Self.macroPoint, similar = Self.similarFocus
+        let sigma: Double = studio ? 4 : min(28, max(12, Double(max(width,height)) * 0.005))
         // Persist anchor bytes and running sums by strip, regardless of frame
         // count. An I/O failure throws back to the original capture.
         let fm = FileManager.default
@@ -288,7 +310,7 @@ struct Merge {
                 let frame = try load(i)
                 guard frame.extent == extent else { throw Problem("Frame dimensions changed.") }
                 let map = studio ? frame : focusMap(frame)
-                let blurred = frame.clampedToExtent().applyingGaussianBlur(sigma:4).cropped(to:extent)
+                let blurred = frame.clampedToExtent().applyingGaussianBlur(sigma:sigma).cropped(to:extent)
                 for y in stride(from:0, to:height, by:stripHeight) {
                     try Task.checkCancellation()
                     try autoreleasepool {
@@ -299,12 +321,12 @@ struct Merge {
                         var color = [UInt16](repeating:0,count:count * 4)
                         var score = [UInt8](repeating:0,count:count * 4)
                         var mean = score, anchor = score, anchorPoint = score
-                        let strideBytes = MemoryLayout<SIMD4<Float>>.stride + (studio ? 8 : 4)
+                        let strideBytes = MemoryLayout<SIMD4<Float>>.stride + 8
                         let start = UInt64(y * width * strideBytes)
                         try scratch.seek(toOffset:start)
                         if i > 0 {
                             try read(&anchor)
-                            if studio { try read(&anchorPoint) }
+                            try read(&anchorPoint)
                             try read(&sums)
                         }
                         color.withUnsafeMutableBytes { buf in
@@ -335,7 +357,25 @@ struct Merge {
                                 // transition to the original as evidence diverges.
                                 weight = confidence[max(delta, pointDelta)]
                             } else {
-                                weight = weights[Int(score[j])] * confidence[delta]
+                                // Store the anchor's linear RGB and focus score together.
+                                // A large point discrepancy at similar sharpness suggests
+                                // a displaced edge. Allow genuinely refocused texture to
+                                // bypass that check, subject to the broad colour veto.
+                                let r = UInt8(color[j] >> 8)
+                                let g = UInt8(color[j+1] >> 8)
+                                let b = UInt8(color[j+2] >> 8)
+                                if i == 0 {
+                                    anchorPoint[j] = r
+                                    anchorPoint[j+1] = g
+                                    anchorPoint[j+2] = b
+                                    anchorPoint[j+3] = score[j]
+                                }
+                                let point = max(abs(Int(r) - Int(anchorPoint[j])),
+                                                abs(Int(g) - Int(anchorPoint[j+1])),
+                                                abs(Int(b) - Int(anchorPoint[j+2])))
+                                let gain = max(0, Int(score[j]) - Int(anchorPoint[j+3]))
+                                let agreement = 1 - similar[gain] * (1 - pointGate[point])
+                                weight = weights[Int(score[j])] * coarseGate[delta] * agreement
                             }
                             let rgb = SIMD4<Float>(Float(color[j]), Float(color[j+1]), Float(color[j+2]), 1)
                             sums[p] += rgb * weight
@@ -343,9 +383,9 @@ struct Merge {
                         if i < frameCount - 1 {
                             if i == 0 {
                                 try write(anchor,to:scratch)
-                                if studio { try write(anchorPoint,to:scratch) }
+                                try write(anchorPoint,to:scratch)
                             } else {
-                                try scratch.seek(toOffset:start + UInt64(count * (studio ? 8 : 4)))
+                                try scratch.seek(toOffset:start + UInt64(count * 8))
                             }
                             try write(sums,to:scratch)
                         } else {

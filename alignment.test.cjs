@@ -79,3 +79,41 @@ for(const angle of [-1.5,-.25,.3,1.6]){
   console.log('Mixed transform',angle,'error',e)
   assert.ok(e<.5)
 }
+
+const {verifyStackBridge: verifyBridge}=require('./Source/register.js')
+// Opposite sides of the texture come into focus in different frames.
+// The central plane shares both thread patterns, but blurred.
+function focusPlane(x,y,level) {
+  const weight=x<80 ? 1-level : level
+  return 128+.6*(specimen(x,y)-128)+weight*55*Math.cos(x*2.05+y*1.2)
+}
+const frames=[0,.5,1].map((level,i)=>render(160,120,i,-i,1,false,(x,y)=>focusPlane(x,y,level)))
+const [near, middle, far]=frames
+const pose=r=>[r[0]/640,r[1]/480,r[2],r[4]]
+const detailed=[0,.5,1].map((level,i)=>render(640,480,i,-i,1,false,(x,y)=>focusPlane(x,y,level)))
+function adjacent(i) {
+  const coarse=match(frames[i],frames[i+1],160,120,[])
+  assert.equal(coarse.length,5)
+  return match(detailed[i],detailed[i+1],640,480,[coarse[0]*4,coarse[1]*4,coarse[2],coarse[4]])
+}
+const first=adjacent(0),second=adjacent(1)
+const direct=match(near,far,160,120,[])
+const via=verifyBridge(near,far,160,120,pose(first),pose(second))
+assert.deepEqual(direct,[])
+assert.equal(first.length,5)
+assert.equal(second.length,5)
+assert.equal(via.length,4)
+assert.ok(Math.hypot(via[0]*640-8,via[1]*480+8)<.5)
+assert.ok(Math.abs(via[2]-1)<.002 && Math.abs(via[3])<.001)
+// Reject mismatched anchor, excessive composed motion, and plausible
+// individual estimates which jointly contradict the anchor.
+const identity=[0,0,1,0]
+for (const [reference, bridge, local] of [
+    [near,identity,identity],
+    [near,[.04,0,1,0],[.04,0,1,0]],
+    [near,[0,0,1.04,0],[0,0,1.04,0]],
+    [near,[0,0,1,.03],[0,0,1,.03]],
+    [near,[0,NaN,1,0],identity],
+    [render(160,120,0,0,1,false,texture(457)),pose(first),pose(second)]
+]) assert.deepEqual(verifyBridge(reference,far,160,120,bridge,local),[])
+console.log('Focus neighbour recovery and bridge rejection checks passed')

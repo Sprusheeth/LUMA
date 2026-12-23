@@ -128,6 +128,51 @@ enum MergeTests {
         guard let result = CIImage(contentsOf:url), result.extent == area else { throw Problem("Detail size changed") }
     }
 
+    static func verifyFocusMotion() throws {
+        // A sharp repeating edge over a deeply defocused reference changes
+        // point colour substantially without changing coarse neighbourhoods.
+        // Moving the same sharp edge one pixel should keep the anchor intact.
+        let w = 512, h = 128
+        var bytes = [UInt8]()
+        for _ in 0..<h {
+            for x in 0..<w {
+                let v: UInt8 = (x/14).isMultiple(of:2) ? 20 : 230
+                bytes.append(contentsOf:[v,v,v,255])
+            }
+        }
+        let crisp = CIImage(bitmapData:Data(bytes),bytesPerRow:w*4,
+                            size:CGSize(width:w,height:h),format:.RGBA8,colorSpace:p3)
+        let soft = crisp.clampedToExtent().applyingGaussianBlur(sigma:11).cropped(to:crisp.extent)
+        let shifted = crisp.clampedToExtent().transformed(by:.init(translationX:1,y:0)).cropped(to:crisp.extent)
+        let ref = try engine.plane(crisp,w,h)
+        let recovered = try engine.plane(engine.fuse([soft,crisp]),w,h)
+        let guarded = try engine.plane(engine.fuse([crisp,shifted]),w,h)
+        var error = 0, worstGhost = 0
+        for x in 64..<(w-64) {
+            let i = h/2*w + x
+            error += abs(Int(recovered[i])-Int(ref[i]))
+            worstGhost = max(worstGhost,abs(Int(guarded[i])-Int(ref[i])))
+        }
+        let meanError = Double(error)/Double(w-128)
+        print("Defocus recovery MAE",meanError,"shifted edge maximum error",worstGhost)
+        precondition(meanError < 12, "A blurred anchor vetoed sharp detail")
+        precondition(worstGhost < 12, "A displaced edge contaminated the sharp reference")
+    }
+
+    static func verifyStudioTone() throws {
+        let bounds = CGRect(x:0,y:0,width:640,height:320)
+        // A small, dark subject against a bright background. The subject falls
+        // below the old fifth-of-frame shadow metering threshold.
+        let subject = CIImage(color:CIColor(red:0.15,green:0.15,blue:0.15))
+            .cropped(to:CGRect(x:272,y:0,width:96,height:320))
+        let field = subject.composited(over:CIImage(color:.white).cropped(to:bounds))
+        let single = try engine.plane(engine.develop(field),128,64)
+        let studio = try engine.plane(engine.develop(field,studio:true),128,64)
+        let mid = 32*128+64
+        print("Small subject Detail and Studio",single[mid],studio[mid],"highlight",studio[mid+32])
+        precondition(Int(studio[mid]) >= Int(single[mid])+3 && studio[mid+32] >= 252)
+    }
+
     static func verifyLargeStack() throws {
         let rect = CGRect(x:0,y:0,width:3200,height:3000)
         let frame = CIImage(color:CIColor(red:0.5,green:0.5,blue:0.5)).cropped(to:rect)
@@ -139,6 +184,8 @@ enum MergeTests {
 
     static func main() throws {
         try verifyDetail()
+        try verifyFocusMotion()
+        try verifyStudioTone()
         try verifyLargeStack()
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -169,7 +216,10 @@ enum MergeTests {
             return url
         }
         let start = Date()
-        let output = try engine.run(urls, columns: 0, scriptURL: js)
+        var alignedIndices = [Int]()
+        let output = try engine.run(urls, columns: 0, scriptURL: js, positions:[0.50,0.54],
+                                    onAligned:{ alignedIndices = $0 })
+        precondition(alignedIndices == [0,1], "Missing registration diagnostics")
         print("Two-frame \(width)x\(height) registration, stack and export \(Date().timeIntervalSince(start)) s")
         defer { try? fm.removeItem(at: output) }
         guard let result = CIImage(contentsOf: output) else { throw Problem("Unreadable test PNG") }

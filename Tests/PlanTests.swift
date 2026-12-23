@@ -19,8 +19,11 @@ enum PlanTests {
             (1.0/100, 250, false, 5),
             (1.0/200, 251, false, 5),
             (1.0/60, 500, false, 5),
-            (1.0/40, 100, false, 3),
-            (1.0/1000, 800, false, 3),
+            (1.0/40, 100, false, 5),
+            (1.0/1000, 800, false, 5),
+            (1.0/20, 100, false, 3),
+            (1.0/21, 1599, false, 5),
+            (1.0/1000, 1600, false, 3),
             (1.0/200, 120, true, 3),
             (0, 120, false, 3),
             (.nan, 120, false, 3),
@@ -37,11 +40,17 @@ enum PlanTests {
                 precondition(p.allSatisfy { $0.isFinite && (0...1).contains($0) })
                 let ordered = p.sorted()
                 for i in 1..<ordered.count {
-                    precondition(abs(ordered[i] - ordered[i-1] - 0.025) < 0.0001, "Uneven steps \(p)")
+                    precondition(abs(ordered[i] - ordered[i-1] - 0.04) < 0.0001, "Uneven steps \(p)")
                 }
                 checked += 1
             }
         }
+        let report = StackReport(targets:[0.5,0.42,0.46,0.54,0.58], aligned:[0,2,3], studio:false, balanced:true)
+        precondition(report.summary == "3/5 aligned")
+        precondition(report.note.contains("0.420–0.580") && report.note.contains("0.460–0.540"))
+        precondition(report.note.contains("Both endpoints dropped"))
+        let complete = StackReport(targets:[0.2,0.3], aligned:[0,1], studio:true, balanced:false)
+        precondition(!complete.note.contains("dropped") && complete.summary == "2/2 aligned")
         let pairs:[(Float,Float)] = [(0,1),(0.34,0.16),(0.89,0.91)]
         for n in [5,9,15] {
             for (a,b) in pairs {

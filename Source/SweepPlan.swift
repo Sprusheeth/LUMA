@@ -1,3 +1,5 @@
+import Foundation
+
 // A conservative starting policy. Only a device comparison can calibrate it.
 enum CapturePolicy {
     static func preferDetail(seconds: Double, iso: Float, flash: String) -> Bool {
@@ -33,7 +35,7 @@ struct SweepPlan {
     init(center: Float, exposureSeconds: Double, iso: Float, constrained: Bool) {
         let count: Int
         if constrained || !exposureSeconds.isFinite || exposureSeconds <= 0 ||
-            !iso.isFinite || iso <= 0 || exposureSeconds >= 1.0 / 40 || iso >= 800 {
+            !iso.isFinite || iso <= 0 || exposureSeconds >= 1.0 / 20 || iso >= 1600 {
             count = 3
         } else if exposureSeconds <= 1.0 / 120 && iso <= 250 {
             count = 7
@@ -42,7 +44,7 @@ struct SweepPlan {
         }
 
         let anchor: Float = center.isFinite ? min(1, max(0, center)) : 0.5
-        let step: Float = 0.025
+        let step: Float = 0.04
         // Move the scan inward at either end of travel. Keep the actual AF
         // frame as the registration reference even when it is off-center.
         let left = min(Int(anchor / step), max(count/2, count - 1 - Int((1-anchor) / step)))
@@ -50,5 +52,29 @@ struct SweepPlan {
         var offsets = Array((-left)...right).filter { $0 != 0 }
         if left > right { offsets.reverse() }
         positions = [anchor] + offsets.map { min(1, max(0, anchor + Float($0) * step)) }
+    }
+}
+
+
+struct StackReport {
+    let targets: [Float]
+    let aligned: [Int]
+    let studio: Bool
+    let balanced: Bool
+    var summary: String { "\(aligned.count)/\(targets.count) aligned" }
+    var note: String {
+        var lines = [summary + (balanced ? " · Balanced" : " · Quality")]
+        let used = aligned.compactMap { targets.indices.contains($0) ? targets[$0] : nil }
+        if !studio, let low = targets.min(), let high = targets.max(),
+           let first = used.min(), let last = used.max() {
+            func span(_ a: Float, _ b: Float) -> String {
+                String(format:"%.3f–%.3f", locale:Locale(identifier:"en_US_POSIX"), Double(a), Double(b))
+            }
+            lines.append("Lens targets " + span(low,high))
+            lines.append("Aligned range " + span(first,last))
+            if low != first && high != last { lines.append("Both endpoints dropped") }
+            else if low != first || high != last { lines.append("One endpoint dropped") }
+        }
+        return lines.joined(separator:"\n")
     }
 }

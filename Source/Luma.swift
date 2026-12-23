@@ -262,15 +262,12 @@ struct Finder: View {
     }
 
     private var bar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image("BrandMark").resizable().scaledToFit().frame(width: 27, height: 27)
-                if selected?.hasTorch != true {
-                    Text("PHOTERYN").font(.system(size: 13, weight: .semibold)).tracking(1.8)
-                        .foregroundStyle(Color.ivory)
-                }
+        HStack(spacing: 6) {
+            Button { openTools(2) } label: {
+                Image("BrandMark").resizable().scaledToFit().frame(width: 26, height: 26)
+                    .frame(width: 44,height: 44).contentShape(Rectangle())
             }
-            .accessibilityElement(children: .ignore).accessibilityLabel("Photeryn")
+            .accessibilityLabel("PHOTERYN settings")
             .shadow(color: .black, radius: 4)
             if selected?.hasTorch == true {
                 Menu {
@@ -301,6 +298,16 @@ struct Finder: View {
                 }.accessibilityLabel("Continuous light, \(cam.torchLevel) percent")
             }
             Spacer(minLength: 0)
+            if !cam.video && (stacking || !raw) {
+                ViewThatFits(in:.horizontal) {
+                    Text(detail ? "DETAIL" : "NATURAL")
+                        .font(.system(size:10,weight:.bold,design:.monospaced)).tracking(1.2)
+                        .foregroundStyle(detail ? Color.signal : Color.ivory).fixedSize()
+                    Color.clear.frame(width:0,height:0)
+                }
+                .layoutPriority(-1)
+                .shadow(color:.black,radius:3)
+            }
             Menu {
                 if cam.video { movieSettings }
                 if !stacking && !cam.video {
@@ -331,7 +338,7 @@ struct Finder: View {
                     Text(captureInfo).font(.system(size: 12, weight: .semibold, design: .monospaced))
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
                 }
-                .padding(.horizontal, 13).frame(minHeight: 44).instrument(true)
+                .padding(.horizontal, 10).frame(minHeight: 44).instrument(true)
             }
             .accessibilityLabel("Capture settings, \(captureInfo)")
             Menu {
@@ -422,23 +429,25 @@ struct Finder: View {
                     }
                 } label: {
                     Text(item.uppercased())
-                        .font(.system(size: 12, weight: .bold)).tracking(0.8)
-                        .foregroundStyle(active ? Color.black : .white)
+                        .font(.system(size: 11, weight: .bold)).tracking(1.0)
+                        .foregroundStyle(active ? Color.signal : Color.white.opacity(0.7))
                         .lineLimit(1).minimumScaleFactor(0.75)
-                        .frame(width: vertical ? 74 : 79, height: 36)
-                        .background {
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .overlay(alignment: .bottom) {
                             if active {
-                                Capsule().fill(Color.signal).matchedGeometryEffect(id: "mode", in: selection)
+                                Capsule().fill(Color.signal).frame(width: 16, height: 3)
+                                    .matchedGeometryEffect(id: "mode", in: selection)
+                                    .padding(.bottom, 4)
                             }
                         }
-                        .frame(height: 44).contentShape(Rectangle())
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel(item == "Macro" ? "Macro" : item)
                 .accessibilityAddTraits(active ? .isSelected : [])
                 .disabled((item == "Macro" && ultra?.isFocusModeSupported(.continuousAutoFocus) != true) || (item == "Studio" && mainLens == nil) || frozen)
             }
         }
-        .padding(.horizontal, 4).instrument()
+        .frame(maxWidth: vertical ? 72 : 400)
         .animation(animation, value: mode)
     }
 
@@ -483,7 +492,7 @@ struct Finder: View {
             }
             .lineLimit(1).minimumScaleFactor(0.58)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(active ? Color.signal.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 16))
+            .background(active ? Color.signal.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
         }
         .accessibilityLabel(name(setting)).accessibilityValue(readout(setting))
@@ -499,7 +508,7 @@ struct Finder: View {
                 }
             }
         }
-        .padding(.horizontal, 7).padding(.vertical, 4).instrument()
+        .padding(.horizontal, 3).padding(.vertical, 2)
         .disabled(!cam.ready || cam.busy || remaining > 0)
     }
 
@@ -535,27 +544,49 @@ struct Finder: View {
 
     @AppStorage("photeryn.planes") private var planes = 9
 
+    private func markButton(_ first: Bool) -> some View {
+        let position = first ? cam.markA : cam.markB
+        let title = first ? "A" : "B"
+        return Button { cam.markFocus(first:first) } label: {
+            VStack(spacing:3) {
+                Text("MARK " + title).font(.system(size:10,weight:.semibold)).tracking(0.6)
+                Text(position.map { String(format:"%.3f",Double($0)) } ?? "—")
+                    .font(.system(size:13,weight:.semibold,design:.monospaced))
+            }
+            .frame(maxWidth:.infinity,minHeight:44).contentShape(Rectangle())
+            .foregroundStyle(position == nil ? Color.white : Color.signal)
+        }.accessibilityHint("Tap a detail and let focus settle before marking it.")
+    }
+
     private var focusRange: some View {
-        HStack(spacing:4) {
-            Button("Auto") { cam.clearMarks(); cam.status = ""; cam.automatic("Focus") }
-                .foregroundStyle(cam.markA == nil && cam.markB == nil ? Color.signal : .white)
-            Button(cam.markA == nil ? "Mark A" : "A ✓") { cam.markFocus(first:true) }
-            Button(cam.markB == nil ? "Mark B" : "B ✓") { cam.markFocus(first:false) }
+        HStack(spacing:2) {
+            Button {
+                cam.clearMarks()
+                cam.status = ""
+                cam.automatic("Focus")
+            } label: {
+                Text("AUTO").font(.system(size:12,weight:.bold)).tracking(0.6)
+                    .frame(maxWidth:.infinity,minHeight:44).contentShape(Rectangle())
+            }.foregroundStyle(cam.markA == nil && cam.markB == nil ? Color.signal : .white)
+            markButton(true)
+            markButton(false)
             Menu {
                 Picker("Marked range",selection:$planes) {
                     ForEach([5,9,15],id:\.self) { count in Text("\(count) planes").tag(count) }
                 }
-                Text("Tap the first depth and wait for focus. Mark A. Repeat for B.")
+                Text("Tap a depth, wait for focus, then mark A. Repeat at the other depth for B.")
             } label: {
-                Text(cam.markA != nil && cam.markB != nil ? "\(planes) planes" : "Range ▾")
-                    .foregroundStyle(Color.signal)
+                VStack(spacing:3) {
+                    Text("A–B RANGE").font(.system(size:10,weight:.semibold)).tracking(0.5)
+                    Text("\(planes) ▾").font(.system(size:13,weight:.semibold,design:.monospaced))
+                        .foregroundStyle(Color.signal)
+                }.frame(maxWidth:.infinity,minHeight:44).contentShape(Rectangle())
             }
-        }.font(.footnote.weight(.semibold)).buttonStyle(.bordered)
-            .controlSize(.regular).disabled(frozen)
+        }.lineLimit(1).minimumScaleFactor(0.72).disabled(frozen)
     }
 
     private var macroPanel: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 3) {
             if cam.busy {
                 if cam.macroTotal > 0 {
                     HStack(spacing: 5) {
@@ -569,21 +600,22 @@ struct Finder: View {
                     if cam.macroStep == 0 || cam.macroBlending {
                         ProgressView().controlSize(.small).accessibilityHidden(true)
                     }
-                    Text(cam.status).font(.subheadline.weight(.semibold))
+                    Text(cam.status).font(.footnote.weight(.semibold))
                         .monospacedDigit().multilineTextAlignment(.center)
                 }
                 if cam.macroTotal > 0 && cam.macroMegapixels > 0 {
                     Text("\(cam.macroTotal) \(studio ? "frames" : "focus planes")  ·  \(cam.macroMegapixels) MP target")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+            } else if studio {
+                HStack(spacing:10) {
+                    Image(systemName:"square.stack.3d.up").foregroundStyle(Color.signal)
+                    Text("Frame averaging").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("Hold steady").font(.caption).foregroundStyle(.secondary)
+                }.padding(.horizontal,14).frame(minHeight:44)
             } else {
-                if !studio { focusRange }
-                else { Label("Frame averaging",systemImage:"square.stack.3d.up")
-                    .font(.subheadline.bold()).foregroundStyle(Color.signal)
-                }
-                Text(studio ? "Use a still subject. Keep the phone steady." : "Auto or tap a depth, wait, then mark A and B.")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                focusRange
             }
         }
         .accessibilityElement(children: .contain)
@@ -627,27 +659,29 @@ struct Finder: View {
                     if level && cam.ready { HorizonGuide().allowsHitTesting(false) }
                 }
                 .clipped()
-            if remaining > 0 {
-                Text("\(remaining)").font(.system(size: 86, weight: .thin))
-                    .shadow(radius: 8).monospacedDigit()
-            } else if !cam.status.isEmpty && !(stacking && cam.busy) {
-                status.frame(maxHeight: .infinity, alignment: cam.ready && !cam.hasRecovery ? .top : .center)
-            } else if let started, cam.recording {
-                Text(started, style: .timer).font(.headline.monospacedDigit())
-                    .fixedSize().padding(.horizontal, 16).padding(.vertical, 6)
-                    .background(.red, in: Capsule())
-                    .padding(.top, 10)
-                    .frame(maxHeight: .infinity, alignment: .top)
-            } else if !stacking && !cam.video && (delay > 0 || (flash != "Off" && !raw && !cam.manualExposure)) {
-                HStack {
-                    if delay > 0 { Label("\(delay)s", systemImage: "timer") }
-                    if flash != "Off" && !raw && !cam.manualExposure { Label(flash, systemImage: "bolt.fill") }
+            Group {
+                if remaining > 0 {
+                    Text("\(remaining)").font(.system(size: 86, weight: .thin))
+                        .shadow(radius: 8).monospacedDigit()
+                } else if !cam.status.isEmpty && !(stacking && cam.busy) {
+                    status.frame(maxHeight: .infinity, alignment: cam.ready && !cam.hasRecovery ? .top : .center)
+                } else if let started, cam.recording {
+                    Text(started, style: .timer).font(.headline.monospacedDigit())
+                        .fixedSize().padding(.horizontal, 16).padding(.vertical, 6)
+                        .background(.red, in: Capsule())
+                        .padding(.top, 10)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                } else if !stacking && !cam.video && (delay > 0 || (flash != "Off" && !raw && !cam.manualExposure)) {
+                    HStack {
+                        if delay > 0 { Label("\(delay)s", systemImage: "timer") }
+                        if flash != "Off" && !raw && !cam.manualExposure { Label(flash, systemImage: "bolt.fill") }
+                    }
+                    .font(.caption.bold()).foregroundStyle(Color.signal)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(.black.opacity(0.65), in: Capsule())
+                    .padding(.top, 10).frame(maxHeight: .infinity, alignment: .top)
                 }
-                .font(.caption.bold()).foregroundStyle(Color.signal)
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(.black.opacity(0.65), in: Capsule())
-                .padding(.top, 10).frame(maxHeight: .infinity, alignment: .top)
-            }
+            }.padding(.top,wide ? 44 : 0)
             if (!stacking || macro) && cam.ready && !cam.busy && remaining == 0 && (cam.status.isEmpty || !cam.hasRecovery) {
                 VStack {
                     Spacer(minLength: 0)
@@ -729,7 +763,13 @@ struct Finder: View {
         let cancel = cam.canCancelMacro || remaining > 0
         return Button(action: trigger) {
             ZStack {
-                Circle().strokeBorder(Color.ivory, lineWidth: 3)
+                Circle().strokeBorder(Color.ivory.opacity(cam.busy ? 0.35 : 1), lineWidth: 3)
+                if cam.macroTotal > 0 && !cam.macroBlending {
+                    Circle().trim(from:0,to:min(1,CGFloat(cam.macroStep)/CGFloat(cam.macroTotal)))
+                        .stroke(Color.signal,style:StrokeStyle(lineWidth:3,lineCap:.round))
+                        .padding(1.5).rotationEffect(.degrees(-90))
+                        .animation(animation,value:cam.macroStep)
+                }
                 if cancel {
                     Image(systemName: "xmark").font(.title2.weight(.medium))
                 } else if cam.busy && !cam.recording {
@@ -770,7 +810,10 @@ struct Finder: View {
                             .font(.system(size: 22)).frame(width: 54, height: 54).instrument(true)
                     }.disabled(frozen).accessibilityLabel("Switch front and rear camera")
                 } else {
-                    Color.clear.frame(width: 54, height: 54)
+                    Button { openTools(2) } label: {
+                        Image(systemName:"gearshape").font(.system(size:20,weight:.medium))
+                            .frame(width:54,height:54).instrument(true)
+                    }.disabled(cam.busy || cam.recording).accessibilityLabel("Settings")
                 }
             }
             shutter
@@ -782,24 +825,50 @@ struct Finder: View {
         else if cam.ready || !cam.ranges.isEmpty { controls }
     }
 
+    private var deck: some View {
+        meters
+            .padding(.horizontal,6)
+            .frame(maxWidth:480,minHeight:48)
+            .background(Color(white:0.085),in:RoundedRectangle(cornerRadius:15,style:.continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius:15,style:.continuous)
+                    .strokeBorder(.white.opacity(0.095),lineWidth:0.7)
+                    .allowsHitTesting(false)
+            }
+    }
+
+    private var portraitFinder: some View {
+        VStack(spacing:4) {
+            bar.padding(.horizontal,10)
+            viewfinder(wide:false).frame(maxWidth:.infinity,maxHeight:.infinity)
+            deck.padding(.horizontal,10)
+            modes(vertical:false).padding(.horizontal,10)
+            captureRail(vertical:false).padding(.horizontal,28).padding(.vertical,4)
+        }
+    }
+
+    // Float the format strip along the top in landscape. Let the preview
+    // extend behind it while reserving space for the status and focus UI.
+    private var landscapeFinder: some View {
+        HStack(spacing:6) {
+            modes(vertical:true)
+            VStack(spacing:3) {
+                viewfinder(wide:true)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
+                    .overlay(alignment:.top) { bar.padding(.horizontal,4) }
+                deck
+            }
+            captureRail(vertical:true).padding(.vertical,14)
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let wide = geo.size.width > geo.size.height
-            HStack(spacing: 0) {
-                if wide { modes(vertical: true).padding(.trailing, 6) }
-                VStack(spacing: wide ? 0 : 5) {
-                    bar.padding(.horizontal, 14)
-                    viewfinder(wide: wide)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    meters.padding(.horizontal, 10).frame(maxWidth: 480, minHeight: 52)
-                    if !wide {
-                        captureRail(vertical: false).padding(.horizontal, 28).padding(.vertical, 3)
-                        modes(vertical: false)
-                    }
-                }
-                if wide { captureRail(vertical: true).padding(.vertical, 26).padding(.leading, 6) }
+            Group {
+                if geo.size.width > geo.size.height { landscapeFinder }
+                else { portraitFinder }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(width:geo.size.width,height:geo.size.height)
         }
         .foregroundStyle(.white)
         .buttonStyle(.plain)
@@ -883,15 +952,23 @@ private struct Review: View {
                         }.pickerStyle(.segmented)
                     }
                 } else { Label("View the saved file in Photos",systemImage:"photo.on.rectangle") }
-                Text(item.date.formatted()).font(.headline)
-                Text(item.note)
-                if !item.size.isEmpty { Text("Saved pixels  \(item.size)").monospacedDigit() }
-                Text("PHOTERYN " + item.version).font(.footnote)
-                Text(item.stem).font(.caption.monospaced()).textSelection(.enabled)
+                VStack(alignment:.leading,spacing:12) {
+                    Text("CAPTURE REPORT").font(.caption.bold()).tracking(1.2).foregroundStyle(Color.signal)
+                    Text(item.note).font(.body).fixedSize(horizontal:false,vertical:true)
+                    Divider()
+                    if !item.size.isEmpty { LabeledContent("Output",value:item.size).monospacedDigit() }
+                    LabeledContent("Saved",value:item.date.formatted())
+                    LabeledContent("PHOTERYN",value:item.version)
+                    Text(item.stem).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                .font(.subheadline).textSelection(.enabled).padding(16)
+                .frame(maxWidth:.infinity,alignment:.leading)
+                .background(Color(white:0.09),in:RoundedRectangle(cornerRadius:18))
+
                 Text("Gallery shows local previews. Inspect the full files in Photos for sharpness, colour and HDR.")
                     .font(.footnote).foregroundStyle(.secondary)
             }.padding()
-        }.navigationTitle(item.mode)
+        }.navigationTitle(item.mode).navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -917,6 +994,9 @@ private struct Gallery: View {
                                         Text(item.mode).font(.headline)
                                         Text(item.date.formatted()).font(.caption).foregroundStyle(.secondary)
                                         Text(item.size.isEmpty ? item.note : item.size).font(.caption.monospaced())
+                                        if item.mode == "Macro Stack" || item.mode == "Studio" {
+                                            Text(item.note).font(.caption).foregroundStyle(Color.signal).lineLimit(3)
+                                        }
                                     }
                                 }
                             }
@@ -940,6 +1020,7 @@ private struct Gallery: View {
 private struct CameraSettings: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var camera: Camera
+    @AppStorage("photeryn.handheld") private var handheld = false
     @AppStorage("photeryn.detail") private var detail = true
     @AppStorage("photeryn.history") private var history = true
     @AppStorage("photeryn.planes") private var planes = 9
@@ -949,6 +1030,16 @@ private struct CameraSettings: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    HStack(spacing:12) {
+                        Image("BrandMark").resizable().scaledToFit().frame(width:38,height:38)
+                        VStack(alignment:.leading,spacing:4) {
+                            Text("PHOTERYN").font(.headline).tracking(1.5)
+                            Text("Version " + CaptureEntry.buildLabel).font(.footnote.monospaced())
+                                .foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                    }.padding(.vertical,4)
+                }
                 Section {
                     Picker("Photo resolution", selection:$camera.resolution) {
                         Text("Maximum").tag("Maximum")
@@ -960,11 +1051,12 @@ private struct CameraSettings: View {
                     Text("Detail lifts shadows and enhances texture. Photo and Macro Single save the original plus a 16-bit SDR PNG for JPEG or HEIF. RAW stays untouched. Turn Detail off to allow deferred delivery. Maximum requests the largest eligible size.")
                 }
                 Section {
+                    Toggle("Handheld Macro",isOn:$handheld)
                     Picker("Marked focus range",selection:$planes) {
                         ForEach([5,9,15],id:\.self) { count in Text("\(count) planes").tag(count) }
                     }
                 } header: { Text("Macro Focus Stack") } footer: {
-                    Text("Tap a detail in the preview, let focus settle and tap Mark A. Repeat at a different depth for Mark B. Auto chooses its own range and frame count. For steady illumination choose a light level before focusing.")
+                    Text("Handheld Macro requests Balanced capture for a faster stack. Leave it off for Quality. Auto selects the range and frame count. To set the range, tap a detail, wait for focus and choose Mark A. Repeat at a second depth for Mark B.")
                 }
                 Section {
                     Toggle("Save first JPEG too",isOn:$keep)
@@ -978,7 +1070,6 @@ private struct CameraSettings: View {
                     Toggle("Horizon level",isOn:$level)
                 }
                 Section {
-                    LabeledContent("App version",value:CaptureEntry.buildLabel).textSelection(.enabled)
                     if let url = URL(string:UIApplication.openSettingsURLString) {
                         Link("Camera and Photos permissions",destination:url)
                     }

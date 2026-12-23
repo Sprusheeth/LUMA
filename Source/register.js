@@ -138,3 +138,45 @@ function registerStack(a,b,w,h,prior) {
   return good>=2?best:[]
 }
 if(typeof module!=='undefined')module.exports.registerStack=registerStack
+
+// Only a direct anchor match can be used as a bridge. Both incoming poses
+// use [dx/width, dy/height, scale, roll] about the centre. Compose in pixel
+// space so a rotated portrait image has the right translation as well.
+function verifyStackBridge(anchor, candidate, w, h, bridge, local) {
+  if (w < 64 || h < 64 || anchor.length !== w*h || candidate.length !== w*h) return []
+  function valid(p) {
+    return p.length === 4 && p.every(Number.isFinite) && Math.abs(p[0]) <= .065 &&
+      Math.abs(p[1]) <= .065 && Math.abs(p[2]-1) <= .06001 && Math.abs(p[3]) < .052
+  }
+  if (!valid(bridge) || !valid(local)) return []
+  const c = bridge[2]*Math.cos(bridge[3]), s = bridge[2]*Math.sin(bridge[3])
+  const composed = [bridge[0]+c*local[0]-s*local[1]*h/w,
+                    bridge[1]+s*local[0]*w/h+c*local[1],
+                    bridge[2]*local[2],bridge[3]+local[3]]
+  if (!valid(composed)) return []
+
+  // Independently rediscover the subject at low spatial frequencies, where
+  // changing focus has less effect. Use a separable binomial on the small
+  // thumbnail and keep all original motion, ambiguity and coverage tests.
+  function smooth(input) {
+    const tmp = Array.from(input)
+    const result = Array.from(input)
+    for (let y=0; y<h; y++) for (let x=2; x<w-2; x++) {
+      const i=y*w+x
+      tmp[i]=(input[i-2]+4*input[i-1]+6*input[i]+4*input[i+1]+input[i+2])/16
+    }
+    for (let i=2*w; i<w*(h-2); i++)
+      result[i]=(tmp[i-2*w]+4*tmp[i-w]+6*tmp[i]+4*tmp[i+w]+tmp[i+2*w])/16
+    return result
+  }
+  const check = registerStack(smooth(anchor),smooth(candidate),w,h,[])
+  if (check.length !== 5) return []
+  const shift = Math.hypot(check[0]-composed[0]*w,check[1]-composed[1]*h)
+  const corner = Math.hypot(w,h)/2 * Math.hypot(
+    check[2]*Math.cos(check[4])-composed[2]*Math.cos(composed[3]),
+    check[2]*Math.sin(check[4])-composed[2]*Math.sin(composed[3]))
+  // Keep the fine-scale composition only when the independent estimate
+  // agrees to within a single coarse pixel across the entire field.
+  return shift+corner < .8 ? composed : []
+}
+if(typeof module!=='undefined')module.exports.verifyStackBridge=verifyStackBridge

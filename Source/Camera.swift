@@ -159,6 +159,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var canStack = false
     @Published private(set) var lastCapture = ""
     private var requested = ""
+    private var focusTapTime: TimeInterval?
     private var focusTarget = CGPoint(x:0.5,y:0.5)
     @Published private(set) var manualExposure = false
     @Published private(set) var lastDimensions = ""
@@ -246,16 +247,19 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         job.done = { [weak self] result in
             guard let self else { return }
+            let report = self.sweep?.report
             self.sweep = nil
             switch result {
             case .failure(let error):
                 self.finish(error.localizedDescription)
             case .success(let url):
                 self.notice("Saving stack to Photos.")
-                self.submit(url)
+                self.submit(url,report:report)
             }
         }
-        job.begin(session, target:focusTarget)
+        let recent = focusTapTime.map { ProcessInfo.processInfo.systemUptime - $0 < 6 } ?? false
+        focusTapTime = nil
+        job.begin(session, target:focusTarget, recentTap:recent)
     }
     @Published private(set) var torchLevel = 0
     @Published private(set) var markA: Float?
@@ -345,6 +349,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         queue.async { [self] in
             extinguish()
+            focusTapTime = nil
             if device?.uniqueID != d.uniqueID { focusTarget = CGPoint(x:0.5,y:0.5) }
             device = nil
             rotation = nil
@@ -487,6 +492,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func tap(_ point:CGPoint) {
         guard ready, !busy else { return }
         queue.async { self.locked { d in
+            self.focusTapTime = ProcessInfo.processInfo.systemUptime
             self.focusTarget = point
             if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }
             if d.exposureMode != .custom && d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.autoExpose) { d.exposurePointOfInterest = point; d.exposureMode = .autoExpose }
@@ -506,6 +512,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     d.setExposureTargetBias(0,completionHandler:nil)
                 }
                 if (all || key == "Focus") && d.isFocusModeSupported(.continuousAutoFocus) {
+                    self.focusTapTime = nil
                     self.focusTarget = CGPoint(x:0.5,y:0.5)
                     if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = self.focusTarget }
                     d.focusMode = .continuousAutoFocus
@@ -742,7 +749,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
     private func submit(_ url:URL?, bytes:Data? = nil, proxy:Bool = false, companion:URL? = nil,
-                        missed:Bool = false, retry:Bool = false) {
+                        missed:Bool = false, retry:Bool = false, report:StackReport? = nil) {
         let isMovie = url?.pathExtension == "mov"
         let pixels: String
         if proxy || isMovie { pixels = "" }
@@ -762,7 +769,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         else if stack { note = (detailEnabled ? "Detail" : "Neutral") + " · P3 PNG" + (source == nil ? "" : " + first JPEG") }
         else if proxy { note = requested + " · final size in Photos" }
         else { note = requested + (companion != nil ? " + Detail PNG" : (missed ? " · original only" : "")) }
-        let entry = CaptureEntry(id:UUID(),date:Date(),mode:kind,note:note,size:pixels,version:CaptureEntry.buildLabel)
+        let details = note + (report.map { "\n" + $0.note } ?? "")
+        let entry = CaptureEntry(id:UUID(),date:Date(),mode:kind,note:details,size:pixels,version:CaptureEntry.buildLabel)
         let ext = bytes.flatMap { CGImageSourceCreateWithData($0 as CFData,nil) }
             .flatMap { CGImageSourceGetType($0) }.flatMap { UTType($0 as String)?.preferredFilenameExtension }
         PHPhotoLibrary.shared().performChanges({
@@ -805,7 +813,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 else if missed { message = "Detail skipped. Saved original" }
                 else if companion != nil { message = "Saved Detail + original" }
                 else { message = source == nil ? "Saved to Photos" : "Saved stack + original" }
-                finish(message + suffix)
+                finish(message + (report.map { " · " + $0.summary } ?? "") + suffix)
             } else if companion != nil {
                 // PhotoKit batches are atomic. Retry the unmodified original alone.
                 queue.async { self.submit(url,bytes:bytes,missed:true) }
@@ -827,6 +835,8 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
     private var cancelledByUser = false
     private var stopping: Error?
     var megapixels: Int { Int((Double(size.width) * Double(size.height) / 1e6).rounded()) }
+    private let balanced: Bool
+    private(set) var report: StackReport?
     var bracket: [Float]?
     private var positions: [Float] = []
     private var frames: [URL] = []
@@ -847,6 +857,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         guard output.availablePhotoCodecTypes.contains(.jpeg),
               let selected = valid.max(by: { area($0) < area($1) })
         else { return nil }
+        self.balanced = !studio && UserDefaults.standard.bool(forKey:"photeryn.handheld")
         self.studio = studio
         self.size = selected
         self.lens = lens
@@ -859,12 +870,18 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         defer { lens.unlockForConfiguration() }
         body()
     }
-    func begin(_ session: AVCaptureSession, target:CGPoint) {
+    func begin(_ session: AVCaptureSession, target:CGPoint, recentTap:Bool) {
         observer = NotificationCenter.default.addObserver(forName: AVCaptureSession.wasInterruptedNotification,
                                                            object: session, queue: nil) { [weak self] _ in
             self?.queue.async { [weak self] in
                 self?.cancel(Problem("Camera interrupted. Please retry."))
             }
+        }
+        // A marked range is already defined. Preserve a settled single AF tap
+        // as well. settle still verifies AE, WB and focus before locking.
+        if bracket != nil || (recentTap && lens.focusMode == .locked && !lens.isAdjustingFocus) {
+            settle(23)
+            return
         }
         do {
             try configure {
@@ -933,7 +950,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
                             self.close(Problem("Camera interrupted. Please retry.")); return
                         }
                         let settings = AVCapturePhotoSettings(format:[AVVideoCodecKey:AVVideoCodecType.jpeg])
-                        settings.photoQualityPrioritization = .quality
+                        settings.photoQualityPrioritization = self.balanced ? .balanced : .quality
                         settings.maxPhotoDimensions = self.size
                         self.ticket = settings.uniqueID
                         self.output.capturePhoto(with:settings,delegate:self)
@@ -979,7 +996,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
             if lens.isExposureModeSupported(.continuousAutoExposure) { lens.exposureMode = .continuousAutoExposure }
             if lens.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { lens.whiteBalanceMode = .continuousAutoWhiteBalance }
         }
-        let inputs = frames
+        let inputs = frames, targets = positions
         @Sendable func cleanup() {
             for file in inputs.dropFirst() { try? FileManager.default.removeItem(at:file) }
         }
@@ -994,16 +1011,24 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         guard let anchor = inputs.first else { done?(.failure(Problem("Missing focus frame."))); return }
         progress?(0, inputs.count, true, studio ? "Averaging exposures." : "Blending focus stack.")
         DispatchQueue.global(qos: .userInitiated).async { [self] in
+            var accepted = [Int]()
             let result = autoreleasepool {
                 Result<URL,Error> {
-                    let composite = try Merge().run(inputs, columns:0, studio:self.studio, enhance:detailEnabled)
+                    let composite = try Merge().run(inputs, columns:0, studio:self.studio,
+                                                    enhance:detailEnabled, positions:self.studio ? nil : targets,
+                                                    onAligned:{ accepted = $0 })
+                    defer { try? FileManager.default.removeItem(at:composite) }
                     let staged = anchor.deletingPathExtension().appendingPathExtension("png")
                     try FileManager.default.moveItem(at:composite,to:staged)
                     return staged
                 }
             }
             cleanup()
+            let indices = accepted
             queue.async { [self] in
+                if case .success = result {
+                    report = StackReport(targets:targets, aligned:indices, studio:studio, balanced:balanced)
+                }
                 if case .failure = result, FileManager.default.fileExists(atPath:anchor.path) {
                     done?(.success(anchor))
                 } else { done?(result) }
