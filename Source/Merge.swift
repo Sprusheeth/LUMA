@@ -12,11 +12,40 @@ struct Problem: LocalizedError {
     var errorDescription: String? { message }
 }
 
+enum RenderLook: String, CaseIterable {
+    case natural = "Natural", neutral = "Neutral", classic = "Classic", vivid = "Vivid"
+    case studio = "Studio", flat = "Flat", legacy = "Legacy"
+
+    static var current: Self {
+        Self(rawValue: UserDefaults.standard.string(forKey:"photeryn.look") ?? "") ?? .natural
+    }
+}
+
+// Per-export thumbnail, sampled in PNG scan order. Only this Gallery copy is 8-bit.
+final class BandPreview {
+    private(set) var image: CGImage?
+    func finish(_ bytes: [UInt8], width: Int, height: Int, space: CGColorSpace) {
+        guard bytes.count == width * height * 4,
+              let provider = CGDataProvider(data: Data(bytes) as CFData) else { return }
+        image = CGImage(width:width,height:height,bitsPerComponent:8,bitsPerPixel:32,
+            bytesPerRow:width*4,space:space,bitmapInfo:CGBitmapInfo(rawValue:CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider:provider,decode:nil,shouldInterpolate:true,intent:.defaultIntent)
+    }
+}
+
 struct Merge {
+    private let thumbnail: BandPreview?
+    init(thumbnail: BandPreview? = nil) { self.thumbnail = thumbnail }
+    var ci: CIContext { Self.sharedContext }
+    private func sensitivity(_ image: CIImage) -> Double {
+        let exif = image.properties[kCGImagePropertyExifDictionary as String] as? [String:Any]
+        let ratings = exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber]
+        return ratings?.first?.doubleValue ?? 0
+    }
     // Keep scene colours in wide gamut until SDR output. Only registration,
     // focus scores and motion confidence are reduced to eight bits.
     // Limit Core Image render intermediates independently of Metal fusion.
-    let ci: CIContext = {
+    private static let sharedContext: CIContext = {
         var options: [CIContextOption: Any] = [
         .cacheIntermediates: false,
         .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!,
@@ -63,7 +92,11 @@ struct Merge {
     // Map shadows in linear light. Blend by the brightest channel so a gold
     // surface or coloured highlight keeps its hue. Black stays black. For peak
     // x the gain is 1 + (2^ev - 1)(1-x)^3, with unit gain at white.
-    func develop(_ image: CIImage, studio: Bool = false) throws -> CIImage {
+    func develop(_ image: CIImage, studio: Bool = false, look: RenderLook = .natural,
+                 iso: Double = 0) throws -> CIImage {
+        if look == .neutral { return image }
+        let studio = studio || look == .studio
+        let noise = look == .legacy || !iso.isFinite ? 0 : min(1,max(0,(iso-200)/2200))
         let bounds = image.extent
         try checkPressure(bounds, bytesPerPixel: 12)
         let sample = try autoreleasepool { try plane(image,128,96).sorted() }
@@ -73,7 +106,9 @@ struct Merge {
         let low = Double(sample[sample.count / (studio ? 10 : 5)])
         let dark = min(1, max(0, (146 - median) / 100))
         let shadows = min(1, max(0, (72 - low) / 56))
-        let ev = 0.10 + 0.85 * dark + (studio ? 0.54 : 0.32) * shadows
+        let legacyEV = 0.10 + 0.85 * dark + (studio ? 0.54 : 0.32) * shadows
+        let lift = min(studio ? 0.58 : 0.45, 0.42 * dark + (studio ? 0.45 : 0.18) * shadows)
+        let ev = look == .legacy ? legacyEV : lift * (1 - 0.5 * noise)
         let peak = image.applyingFilter("CIMaximumComponent")
         let curve = CIVector(x:1, y:-3, z:3, w:-1)
         let mask = peak.applyingFilter("CIColorPolynomial", parameters: [
@@ -91,7 +126,7 @@ struct Merge {
                 "inputMinComponents":CIVector(x:0,y:0,z:0,w:1),
                 "inputMaxComponents":CIVector(x:1,y:1,z:1,w:1)])
         let sharp = lifted.clampedToExtent().applyingFilter("CISharpenLuminance",
-            parameters:[kCIInputSharpnessKey:0.42]).cropped(to:bounds)
+            parameters:[kCIInputSharpnessKey:0.42 * (1 - 0.75 * noise)]).cropped(to:bounds)
         // Fade sharpening as any P3 component approaches white. Protect
         // saturated threads and specular reflections without shifting hue.
         let headroom = peak.applyingFilter("CIColorPolynomial",parameters:[
@@ -104,20 +139,31 @@ struct Merge {
             kCIInputMaskImageKey:headroom])
         let detailed = sharp.applyingFilter("CIBlendWithMask",parameters:[
             kCIInputBackgroundImageKey:lifted, kCIInputMaskImageKey:protected]).cropped(to:bounds)
-        guard studio else { return detailed }
+        let styled: CIImage
+        switch look {
+        case .classic, .vivid, .flat:
+            let saturation: Double = look == .classic ? 0.93 : (look == .vivid ? 1.13 : 0.86)
+            let contrast: Double = look == .flat ? 0.96 : 1.0
+            let color = detailed.applyingFilter("CIColorControls",parameters:[
+                kCIInputSaturationKey:saturation, kCIInputContrastKey:contrast])
+            styled = color.applyingFilter("CIBlendWithMask",parameters:[
+                kCIInputBackgroundImageKey:detailed, kCIInputMaskImageKey:headroom])
+        default: styled = detailed
+        }
+        guard studio else { return styled }
 
         // Studio gets a second, broader contrast band after temporal averaging.
         // Gate it with texture and peak-channel headroom so smooth backgrounds
         // and mirror-like highlights keep the ordinary Detail rendering.
         let radius = min(24, max(5, max(bounds.width,bounds.height) * 0.003))
         let amount = 0.22 - 0.08 * dark
-        let clarity = detailed.clampedToExtent().applyingFilter("CIUnsharpMask",
+        let clarity = styled.clampedToExtent().applyingFilter("CIUnsharpMask",
             parameters:[kCIInputRadiusKey:radius, kCIInputIntensityKey:amount]).cropped(to:bounds)
         let unlit = CIImage(color:.black).cropped(to:bounds)
         let localMask = texture.applyingFilter("CIBlendWithMask",parameters:[
             kCIInputBackgroundImageKey:unlit, kCIInputMaskImageKey:mask])
         return clarity.applyingFilter("CIBlendWithMask",parameters:[
-            kCIInputBackgroundImageKey:detailed, kCIInputMaskImageKey:localMask]).cropped(to:bounds)
+            kCIInputBackgroundImageKey:styled, kCIInputMaskImageKey:localMask]).cropped(to:bounds)
     }
 
     func developPhoto(_ bytes: Data) throws -> URL {
@@ -125,7 +171,7 @@ struct Merge {
             throw Problem("Cannot read the original.")
         }
         let upright = image.transformed(by:.init(translationX:-image.extent.minX,y:-image.extent.minY))
-        return try export(develop(upright), bounds:upright.extent)
+        return try export(develop(upright, look:.current, iso:sensitivity(image)), bounds:upright.extent)
     }
 
     func run(_ urls: [URL], columns: Int, scriptURL: URL? = nil, studio: Bool = false,
@@ -182,7 +228,7 @@ struct Merge {
             let percent = 100 * bounds.width * bounds.height / (original.extent.width * original.extent.height)
             onReport(engine + String(format:" · %.1f s fusion · %.1f%% overlap",Date().timeIntervalSince(start),Double(percent))
                      + (fullFrame ? "\nFull frame · reference edges" : "\nOverlap crop"))
-            let result = enhance ? try develop(canvas, studio:studio) : canvas
+            let result = enhance ? try develop(canvas, studio:studio, look:.current, iso:sensitivity(original)) : canvas
             return try export(result, bounds:result.extent)
         }
         let images = try urls.map(open)
@@ -549,6 +595,10 @@ struct Merge {
         let reverse = probe[0] > probe[4]
         let rows = max(1,min(128,524288/w))
         let strideBytes = w*8
+        let step = (max(w,h)+1599)/1600
+        let tw = (w+step-1)/step, th = (h+step-1)/step
+        var small = [UInt8]()
+        if thumbnail != nil { small.reserveCapacity(tw*th*4) }
         for top in stride(from:0,to:h,by:rows) {
             try Task.checkCancellation()
             try checkPressure(bounds,bytesPerPixel:1)
@@ -565,6 +615,11 @@ struct Merge {
                     let dst = raw.bindMemory(to:UInt8.self)
                     for row in 0..<n {
                         let start = (reverse ? n-1-row : row)*w*4
+                        if thumbnail != nil && (top+row).isMultiple(of:step) {
+                            for x in stride(from:0,to:w,by:step) {
+                                for k in 0..<4 { small.append(UInt8(pixels[start+x*4+k] >> 8)) }
+                            }
+                        }
                         let base = row*(strideBytes+1)
                         dst[base] = 1 // PNG Sub, eight bytes per pixel
                         for x in 0..<w {
@@ -604,6 +659,7 @@ struct Merge {
         }
         try chunk("IEND",Data())
         try out.synchronize()
+        thumbnail?.finish(small,width:tw,height:th,space:display)
     }
 
     func export(_ image: CIImage, bounds: CGRect, streaming:Bool = true) throws -> URL {

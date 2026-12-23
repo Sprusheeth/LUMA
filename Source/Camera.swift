@@ -123,7 +123,7 @@ struct CaptureEntry: Codable, Identifiable {
             try FileManager.default.removeItem(at:path(suffix))
         }
     }
-    func record(result:URL?, original:URL?) throws {
+    func record(result:URL?, original:URL?, thumbnail:BandPreview? = nil) throws {
         guard Self.enabled else { return }
         var folder = Self.directory
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -150,7 +150,13 @@ struct CaptureEntry: Codable, Identifiable {
             try bytes.write(to:path(name),options:.atomic)
         }
         try autoreleasepool { try preview(original,"-original.jpg") }
-        try autoreleasepool { try preview(result,".jpg") }
+        try autoreleasepool {
+            if let thumbnail {
+                guard let image = thumbnail.image, let data = UIImage(cgImage:image).jpegData(compressionQuality:0.94)
+                    else { throw Problem("Gallery preview unavailable.") }
+                try data.write(to:path(".jpg"),options:.atomic)
+            } else { try preview(result,".jpg") }
+        }
     }
 }
 
@@ -187,6 +193,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     private var captureMode = "Photo"
     @Published private(set) var canStack = false
+    @Published private(set) var lastPreview: URL?
+    @Published private(set) var upscaleAt = Double.infinity
     @Published private(set) var lastCapture = ""
     private var requested = ""
     private var focusTapTime: TimeInterval?
@@ -280,6 +288,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         job.done = { [weak self] result in
             guard let self else { return }
             let report = self.sweep?.report
+            let preview = self.sweep?.thumbnail
             let reason = self.sweep?.fallbackReason
             self.sweep = nil
             switch result {
@@ -287,7 +296,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 self.finish(error.localizedDescription)
             case .success(let url):
                 self.notice(self.captureMode + " · saving to Photos")
-                self.submit(url,burst:true,report:report,reason:reason)
+                self.submit(url,burst:true,report:report,reason:reason,thumbnail:url.pathExtension == "png" ? preview : nil)
             }
         }
         let recent = focusTapTime.map { ProcessInfo.processInfo.systemUptime - $0 < 6 } ?? false
@@ -482,6 +491,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 let mp = Int((Double(size.width)*Double(size.height)/1e6).rounded(.down))
                 label = "\(mp) MP"
             } else if movie.connection(with:.audio) == nil { label += " · Silent" }
+            let threshold = Double(d.activeFormat.videoZoomFactorUpscaleThreshold)
             var limits = ["Zoom":1.0...Double(min(10,d.activeFormat.videoMaxZoomFactor))]
             if d.isExposureModeSupported(.continuousAutoExposure) { limits["EV"] = Double(d.minExposureTargetBias)...Double(d.maxExposureTargetBias) }
             if d.isFocusModeSupported(.locked) && d.isLockingFocusWithCustomLensPositionSupported { limits["Focus"] = 0...1 }
@@ -492,8 +502,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 if maximum > minimum && minimum > 0 { limits["Time"] = log2(minimum)...log2(maximum) }
             }
             if d.isLockingWhiteBalanceWithCustomDeviceGainsSupported && d.isWhiteBalanceModeSupported(.locked) { limits["WB"] = 2500...9000 }
-            let defaults = ["Zoom":1.0,"EV":0,"Focus":Double(d.lensPosition),"ISO":Double(d.iso),"Time":log2(max(0.000001,d.exposureDuration.seconds)),"WB":5000]
+            let kelvin = limits["WB"] == nil ? 5000.0 : Double(d.temperatureAndTintValues(for:d.deviceWhiteBalanceGains).temperature)
+            let defaults = ["Zoom":1.0,"EV":0,"Focus":Double(d.lensPosition),"ISO":Double(d.iso),"Time":log2(max(0.000001,d.exposureDuration.seconds)),"WB":kelvin.isFinite ? min(9000,max(2500,kelvin)) : 5000]
             DispatchQueue.main.async { [self] in
+                upscaleAt = max(1,threshold)
                 manualExposure = false
                 if filming {
                     profiles = options
@@ -584,7 +596,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 let duration = CMTimeMaximum(d.activeFormat.minExposureDuration,CMTimeMinimum(time,d.activeFormat.maxExposureDuration))
                 d.setExposureModeCustom(duration:key == "Time" ? duration : AVCaptureDevice.currentExposureDuration,iso:key == "ISO" ? Float(v) : AVCaptureDevice.currentISO,completionHandler:nil)
             case "WB":
-                var g = d.deviceWhiteBalanceGains(for:.init(temperature:Float(v),tint:0))
+                let tint = d.temperatureAndTintValues(for:d.deviceWhiteBalanceGains).tint
+                var g = d.deviceWhiteBalanceGains(for:.init(temperature:Float(v),tint:tint.isFinite ? tint : 0))
                 func limit(_ x:Float)->Float { min(d.maxWhiteBalanceGain,max(1,x)) }
                 g.redGain = limit(g.redGain); g.greenGain = limit(g.greenGain); g.blueGain = limit(g.blueGain)
                 d.setWhiteBalanceModeLocked(with:g,completionHandler:nil)
@@ -654,7 +667,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 }
                 let settings: AVCapturePhotoSettings
                 captureMode = gate != nil ? "Open Gate" : (macro ? "Macro Single" : "Photo")
-                requested = format + " / " + lens.localizedName
+                requested = format + " / " + lens.localizedName + String(format:" · %.2f×",Double(lens.videoZoomFactor))
                 if let gate {
                     guard abs(lens.videoZoomFactor - 1) < 0.001 else {
                         finish("Return to native zoom for Open Gate."); return
@@ -826,7 +839,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         CaptureCheckpoint.mark(mode + " · original saved, rendering Detail")
         DispatchQueue.global(qos:.userInitiated).async { [self] in
             do {
-                let rendered = try autoreleasepool { try Merge().developPhoto(bytes) }
+                let thumbnail = CaptureEntry.enabled ? BandPreview() : nil
+                let rendered = try autoreleasepool { try Merge(thumbnail:thumbnail).developPhoto(bytes) }
                 let pending: URL
                 do {
                     let target = CaptureStore.directory.appendingPathComponent(entry.id.uuidString + "-Detail.png")
@@ -851,7 +865,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     }
                     CaptureCheckpoint.mark(mode + " · Detail saved, building Gallery preview")
                     let combined = CaptureEntry(id:entry.id,date:entry.date,mode:mode,
-                        note:entry.note + " + Detail PNG",size:entry.size,version:entry.version)
+                        note:entry.note + " + " + RenderLook.current.rawValue + " Detail PNG",size:entry.size,version:entry.version)
                     let preview = self.detachConfirmed(pending) ?? pending
                     defer { try? FileManager.default.removeItem(at:preview) }
                     var message = mode + " · original + Detail saved to Photos" + suffix
@@ -860,7 +874,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                             if CaptureEntry.enabled && FileManager.default.fileExists(atPath:entry.path(".jpg").path) {
                                 try FileManager.default.moveItem(at:entry.path(".jpg"),to:entry.path("-original.jpg"))
                             }
-                            try combined.record(result:preview,original:nil)
+                            try combined.record(result:preview,original:nil,thumbnail:thumbnail)
                         }
                     } catch { message += " · Gallery incomplete" }
                     DispatchQueue.main.async { self.lastCapture = mode + " · " + combined.note }
@@ -881,7 +895,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     private func submit(_ url:URL?, bytes:Data? = nil, proxy:Bool = false, burst:Bool = false,
-                        retry:Bool = false, report:StackReport? = nil, reason:String? = nil) {
+                        retry:Bool = false, report:StackReport? = nil, reason:String? = nil, thumbnail:BandPreview? = nil) {
         let isMovie = url?.pathExtension == "mov"
         let pixels: String
         if proxy || isMovie { pixels = "" }
@@ -900,7 +914,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if isMovie { note = "Video" }
         else if retry { note = url?.lastPathComponent.hasSuffix("-Detail.png") == true ? "Recovered Detail PNG" : "Recovered earlier capture" }
         else if route == .firstFrame { note = "First frame only · original JPEG" }
-        else if stack { note = (detailEnabled ? "Detail" : "Neutral") + " · P3 PNG" + (source == nil ? "" : " + first JPEG") }
+        else if stack { note = (detailEnabled ? RenderLook.current.rawValue : "Unstyled") + " · P3 PNG" + (source == nil ? "" : " + first JPEG") }
         else if proxy { note = requested + " · final size in Photos" }
         else { note = requested + " · original" }
         let details = note + (reason.map { "\n" + $0 } ?? "") + (report.map { "\n" + $0.note } ?? "")
@@ -938,12 +952,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 var suffix = pixels.isEmpty ? "" : " · \(pixels)"
                 do {
                     try autoreleasepool {
-                        try entry.record(result:isMovie || proxy ? nil : saved,original:first)
+                        try entry.record(result:isMovie || proxy ? nil : saved,original:first,thumbnail:thumbnail)
                     }
                 } catch { suffix += " · Gallery incomplete" }
                 DispatchQueue.main.async {
                     self.lastDimensions = pixels
                     self.lastCapture = kind + " · " + note
+                    self.lastPreview = CaptureEntry.enabled && !isMovie && !proxy ? entry.path(".jpg") : nil
                 }
                 if develop, let bytes {
                     self.saveDetail(bytes, entry:entry, suffix:suffix)
@@ -970,6 +985,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
     private var stopping: Error?
     var megapixels: Int { Int((Double(size.width) * Double(size.height) / 1e6).rounded()) }
     private let balanced: Bool
+    let thumbnail = CaptureEntry.enabled ? BandPreview() : nil
     private(set) var report: StackReport?
     private(set) var fallbackReason: String?
     var bracket: [Float]?
@@ -1062,7 +1078,8 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
                 positions = bracket
             } else {
                 positions = SweepPlan(center: lens.lensPosition, exposureSeconds: lens.exposureDuration.seconds,
-                                  iso: lens.iso, constrained: constrained).positions
+                                  iso: lens.iso, constrained: constrained,
+                                  wide: UserDefaults.standard.bool(forKey:"photeryn.wideSweep")).positions
             }
             advance()
         } catch { close(error) }
@@ -1084,23 +1101,26 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
             guard let self, !self.ended, self.frames.count == index else { return }
             self.close(self.stopping ?? Problem("Capture timed out. Try again with more light."))
         }
+        let capture: @Sendable () -> Void = { [weak self] in
+            guard let self, !self.ended, self.frames.count == index else { return }
+            guard self.output.connection(with:.video)?.isActive == true else {
+                self.close(Problem("Camera interrupted. Please retry.")); return
+            }
+            let settings = AVCapturePhotoSettings(format:[AVVideoCodecKey:AVVideoCodecType.jpeg])
+            settings.photoQualityPrioritization = self.balanced ? .balanced : .quality
+            settings.maxPhotoDimensions = self.size
+            self.ticket = settings.uniqueID
+            if let reason = SubmitStill(self.output,settings,self) {
+                self.ticket = nil
+                self.close(Problem("Camera rejected settings · " + reason))
+            }
+        }
+        // Studio keeps one focus position throughout the burst.
+        if studio && index > 0 { capture(); return }
         do {
             try configure {
                 lens.setFocusModeLocked(lensPosition:positions[index]) { [weak self] _ in
-                    self?.queue.asyncAfter(deadline:.now()+0.12) { [weak self] in
-                        guard let self, !self.ended, self.frames.count == index else { return }
-                        guard self.output.connection(with:.video)?.isActive == true else {
-                            self.close(Problem("Camera interrupted. Please retry.")); return
-                        }
-                        let settings = AVCapturePhotoSettings(format:[AVVideoCodecKey:AVVideoCodecType.jpeg])
-                        settings.photoQualityPrioritization = self.balanced ? .balanced : .quality
-                        settings.maxPhotoDimensions = self.size
-                        self.ticket = settings.uniqueID
-                        if let reason = SubmitStill(self.output,settings,self) {
-                            self.ticket = nil
-                            self.close(Problem("Camera rejected settings · " + reason))
-                        }
-                    }
+                    self?.queue.asyncAfter(deadline:.now()+0.12,execute:capture)
                 }
             }
         } catch { close(error) }
@@ -1170,7 +1190,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
             let metal = prefs.bool(forKey:"photeryn.metal")
             let result = autoreleasepool {
                 Result<URL,Error> {
-                    let composite = try Merge().run(inputs, columns:0, studio:self.studio,
+                    let composite = try Merge(thumbnail:self.thumbnail).run(inputs, columns:0, studio:self.studio,
                                                     enhance:detailEnabled, positions:self.studio ? nil : targets,
                                                     fullFrame:full, metal:metal,
                                                     onReport:{ diagnostics = $0; CaptureCheckpoint.mark(self.studio ? "Studio · rendering" : "Macro · rendering") },

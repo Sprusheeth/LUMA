@@ -3,6 +3,13 @@ import Foundation
 @main
 enum PlanTests {
     static func main() {
+        for center: Float in [0,0.5,1] {
+            let standard = SweepPlan(center:center, exposureSeconds:0.005, iso:100, constrained:false)
+            let wide = SweepPlan(center:center, exposureSeconds:0.005, iso:100, constrained:false, wide:true)
+            precondition(wide.positions.first == center && Set(wide.positions).count == standard.positions.count)
+            precondition(wide.positions.allSatisfy { (0...1).contains($0) })
+            precondition(wide.positions.max()! - wide.positions.min()! > standard.positions.max()! - standard.positions.min()!)
+        }
         for retry in [true,false] {
             for burst in [true,false] {
                 for fallback in [true,false] {

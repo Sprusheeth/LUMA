@@ -32,7 +32,7 @@ struct SweepPlan {
         return [first] + values
     }
 
-    init(center: Float, exposureSeconds: Double, iso: Float, constrained: Bool) {
+    init(center: Float, exposureSeconds: Double, iso: Float, constrained: Bool, wide: Bool = false) {
         let count: Int
         if constrained || !exposureSeconds.isFinite || exposureSeconds <= 0 ||
             !iso.isFinite || iso <= 0 || exposureSeconds >= 1.0 / 20 || iso >= 1600 {
@@ -44,7 +44,7 @@ struct SweepPlan {
         }
 
         let anchor: Float = center.isFinite ? min(1, max(0, center)) : 0.5
-        let step: Float = 0.04
+        let step: Float = wide && count >= 5 ? 0.055 : 0.04
         // Move the scan inward at either end of travel. Keep the actual AF
         // frame as the registration reference even when it is off-center.
         let left = min(Int(anchor / step), max(count/2, count - 1 - Int((1-anchor) / step)))

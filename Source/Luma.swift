@@ -193,6 +193,10 @@ private struct GateOverlay: View {
 
 struct Finder: View {
     @State private var gate = false
+    @State private var showControls = false
+    @State private var loupe = false
+    @AppStorage("photeryn.history") private var showHistory = true
+    @AppStorage("photeryn.look") private var look = RenderLook.natural.rawValue
     @AppStorage("photeryn.guide") private var guide = GateGuide.native
     @StateObject private var cam = Camera()
     @Environment(\.scenePhase) private var scenePhase
@@ -238,6 +242,7 @@ struct Finder: View {
     }
 
     private func change(_ device: AVCaptureDevice, video: Bool = false, autoMacro: Bool = false, studio: Bool = false, openGate: Bool = false) {
+        loupe = false
         gate = openGate
         macro = autoMacro
         self.studio = studio
@@ -337,10 +342,20 @@ struct Finder: View {
                         .padding(.horizontal,6).frame(minWidth:44,minHeight:44).instrument(true)
                 }.accessibilityLabel("Continuous light, \(cam.torchLevel) percent")
             }
+            if !stacking {
+                Button {
+                    showControls.toggle()
+                    if !showControls { key = "" }
+                } label: {
+                    Image(systemName:"slider.horizontal.3")
+                        .foregroundStyle(showControls || !adjusted.isEmpty ? Color.signal : .white)
+                        .frame(width:44,height:44).instrument(true)
+                }.accessibilityLabel(showControls ? "Hide manual controls" : "Show manual controls")
+            }
             Spacer(minLength: 0)
             if !cam.video && (stacking || !raw) {
                 ViewThatFits(in:.horizontal) {
-                    Text(detail ? "DETAIL" : "NATURAL")
+                    Text(detail ? look.uppercased() : (stacking ? "STACK" : "ORIGINAL"))
                         .font(.system(size:10,weight:.bold,design:.monospaced)).tracking(1.2)
                         .foregroundStyle(detail ? Color.signal : Color.ivory).fixedSize()
                     Color.clear.frame(width:0,height:0)
@@ -393,7 +408,9 @@ struct Finder: View {
                 Button { openTools(1) } label: { Label("Merge Lab",systemImage:"square.stack.3d.up") }
                 Toggle(isOn: $grid) { Label("Grid", systemImage: "grid") }
                 Toggle(isOn: $level) { Label("Horizon level", systemImage: "level") }
-                if cam.hasRecovery { Button("Retry earlier capture") { cam.retrySave() } }
+                if !cam.video {
+                    Toggle(isOn:$loupe) { Label("3× preview only",systemImage:"magnifyingglass") }
+                }
                 if stacking { Toggle("Save first JPEG too", isOn: $keepAnchor) }
                 if !cam.video {
                     if !stacking && !raw && !cam.manualExposure && cam.torchLevel == 0 {
@@ -407,11 +424,11 @@ struct Finder: View {
                 }
                 if !stacking { Button("Full Auto", action: resetControls) }
             } label: {
-                Image(systemName: cam.hasRecovery ? "exclamationmark.icloud" : "slider.horizontal.3").font(.system(size: 17, weight: .medium))
+                Image(systemName:"ellipsis").font(.system(size: 17, weight: .medium))
                     .foregroundStyle(delay > 0 || (flash != "Off" && !raw && !cam.manualExposure) ? Color.signal : .white)
                     .frame(width: 44, height: 44).instrument(true)
             }
-            .accessibilityLabel(cam.hasRecovery ? "Camera options, unsaved capture" : "Camera options")
+            .accessibilityLabel("Camera options")
         }
         .foregroundStyle(.white)
         .disabled(frozen)
@@ -678,9 +695,6 @@ struct Finder: View {
                 .font(.callout.weight(.medium))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 12).padding(.vertical, 9)
-            if cam.hasRecovery && !cam.busy && !cam.recording {
-                Button("Retry earlier capture") { cam.retrySave() }.frame(minHeight: 44)
-            }
             if needsSettings {
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -703,9 +717,11 @@ struct Finder: View {
             Preview(camera: cam, device: cam.ready ? selected : nil, onFocus: focus)
                 .allowsHitTesting(!frozen)
                 .accessibilityLabel("Camera preview")
+                .scaleEffect(loupe ? 3 : 1)
                 .overlay {
                     Group {
-                        if gate && !cam.video { GateOverlay(guide:guide,grid:grid) }
+                        if loupe { Color.clear.allowsHitTesting(false) }
+                        else if gate && !cam.video { GateOverlay(guide:guide,grid:grid) }
                         else { CompositionGuides(grid:grid,macro:macro) }
                     }
                         .aspectRatio(wide ? ratio : 1 / ratio, contentMode: .fit)
@@ -735,6 +751,17 @@ struct Finder: View {
                     .padding(.top, 10).frame(maxHeight: .infinity, alignment: .top)
                 }
             }.padding(.top,wide ? 44 : 0)
+            if loupe || (cam.values["Zoom"] ?? 1) > cam.upscaleAt {
+                VStack {
+                    if loupe {
+                        Button("3× preview only  ×") { loupe = false }
+                            .padding(.horizontal,14).frame(height:44).background(.black.opacity(0.75),in:Capsule())
+                    } else {
+                        Text("Digital zoom").padding(8).background(.black.opacity(0.7),in:Capsule())
+                    }
+                    Spacer()
+                }.font(.caption.bold()).foregroundStyle(Color.signal).padding(.top,wide ? 96 : 56)
+            }
             if (!stacking || macro) && cam.ready && !cam.busy && remaining == 0 {
                 VStack {
                     Spacer(minLength: 0)
@@ -785,6 +812,7 @@ struct Finder: View {
     }
 
     private func trigger() {
+        loupe = false
         if cam.canCancelMacro { cam.cancelMacro(); return }
         if remaining > 0 { cancelTimer(); return }
         guard cam.ready && !cam.busy else { return }
@@ -847,12 +875,20 @@ struct Finder: View {
             layout {
                 Button { openTools(0) } label: {
                     VStack(spacing: 3) {
-                        Image(systemName: "photo.on.rectangle").font(.system(size: 19))
-                        Text("Gallery").font(.system(size: 10, weight: .medium))
+                        if cam.hasRecovery {
+                            Image(systemName:"exclamationmark.icloud").foregroundStyle(Color.signal)
+                            Text("Pending").font(.caption2)
+                        } else if showHistory, let url = cam.lastPreview {
+                            HistoryPreview(url:url,side:128).id(cam.lastCapture)
+                                .frame(width:44,height:44).clipShape(Circle())
+                        } else {
+                            Image(systemName: "photo.on.rectangle").font(.system(size: 19))
+                            Text("Gallery").font(.system(size: 10, weight: .medium))
+                        }
                     }
                     .frame(width: 54, height: 54).instrument(true)
                 }
-                .accessibilityLabel("Gallery, Merge and Settings")
+                .accessibilityLabel(cam.hasRecovery ? "Gallery, pending save" : "Gallery, Merge and Settings")
                 .disabled(cam.busy || cam.recording || remaining > 0)
                 Spacer(minLength: 80)
                 if cam.canCancelMacro || remaining > 0 {
@@ -902,7 +938,7 @@ struct Finder: View {
         VStack(spacing:4) {
             bar.padding(.horizontal,10)
             viewfinder(wide:false).frame(maxWidth:.infinity,maxHeight:.infinity)
-            deck.padding(.horizontal,10)
+            if stacking || showControls { deck.padding(.horizontal,10) }
             modes(vertical:false).padding(.horizontal,10)
             captureRail(vertical:false).padding(.horizontal,28).padding(.vertical,4)
         }
@@ -917,7 +953,7 @@ struct Finder: View {
                 viewfinder(wide:true)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
                     .overlay(alignment:.top) { bar.padding(.horizontal,4) }
-                deck
+                if stacking || showControls { deck }
             }
             captureRail(vertical:true).padding(.vertical,14)
         }
@@ -945,7 +981,7 @@ struct Finder: View {
             }
         }) {
             TabView(selection:$page) {
-                Gallery().tabItem { Label("Gallery",systemImage:"photo.on.rectangle") }.tag(0)
+                Gallery(camera:cam).tabItem { Label("Gallery",systemImage:"photo.on.rectangle") }.tag(0)
                 Lab().tabItem { Label("Merge",systemImage:"square.stack.3d.up") }.tag(1)
                 CameraSettings(camera:cam).tabItem { Label("Settings",systemImage:"gearshape") }.tag(2)
             }.tint(.signal)
@@ -1038,6 +1074,7 @@ private struct Review: View {
 }
 
 private struct Gallery: View {
+    @ObservedObject var camera: Camera
     @Environment(\.dismiss) private var dismiss
     @State private var items: [CaptureEntry] = []
     @State private var message = ""
@@ -1045,6 +1082,13 @@ private struct Gallery: View {
     var body: some View {
         NavigationStack {
             List {
+                if camera.hasRecovery || camera.busy {
+                    Section("Earlier capture") {
+                        if camera.busy { ProgressView() }
+                        else { Button("Retry pending save to Photos") { camera.retrySave() } }
+                        if !camera.status.isEmpty { Text(camera.status).font(.footnote) }
+                    }
+                }
                 if items.isEmpty {
                     ContentUnavailableView("No captures yet",systemImage:"photo.on.rectangle",
                         description:Text(history ? "New photos and recordings appear here after saving to Photos." : "Turn on Gallery history in Settings to record new captures."))
@@ -1077,7 +1121,10 @@ private struct Gallery: View {
                 if !message.isEmpty { Text(message) }
             }.navigationTitle("Gallery")
             .toolbar { Button("Done") { dismiss() } }
-            .task { items = await Task.detached { CaptureEntry.list() }.value }
+            .task(id:camera.busy) {
+                let updated = await Task.detached { CaptureEntry.list() }.value
+                if !Task.isCancelled { items = updated }
+            }
         }
     }
 }
@@ -1085,6 +1132,8 @@ private struct Gallery: View {
 private struct CameraSettings: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var camera: Camera
+    @AppStorage("photeryn.look") private var look = RenderLook.natural.rawValue
+    @AppStorage("photeryn.wideSweep") private var wideSweep = false
     @AppStorage("photeryn.fullFrame") private var fullFrame = true
     @AppStorage("photeryn.metal") private var metal = false
     @AppStorage("photeryn.studioCount") private var studioCount = 4
@@ -1119,18 +1168,24 @@ private struct CameraSettings: View {
                         Text("Balanced").tag("Balanced")
                     }
                     Toggle("Detail processing",isOn:$detail)
+                    if detail {
+                        Picker("Colour",selection:$look) {
+                            ForEach(RenderLook.allCases,id:\.rawValue) { Text($0.rawValue).tag($0.rawValue) }
+                        }
+                    }
                 } header: { Text("Image quality") } footer: {
-                    Text("Detail lifts shadows and enhances texture. Photo and Macro Single save the original plus a 16-bit SDR PNG for JPEG or HEIF. RAW stays untouched. Turn Detail off to allow deferred delivery. Maximum requests the largest eligible size.")
+                    Text("Natural adjusts shadows and texture with ISO. Neutral skips both. Legacy uses Build 12 processing. Photo and Macro Single save the original plus a 16-bit SDR PNG for JPEG or HEIF. RAW stays untouched. Turn Detail off to allow deferred delivery. Maximum requests the largest eligible size.")
                 }
                 Section {
                     Toggle("Keep full frame",isOn:$fullFrame)
+                    Toggle("Wider Auto focus sweep",isOn:$wideSweep)
                     Text("Studio exposures")
                     Picker("Studio exposures",selection:$studioCount) {
                         ForEach([4,8,12],id:\.self) { Text("\($0)").tag($0) }
                     }.pickerStyle(.segmented)
                     Toggle("Metal fusion · Beta",isOn:$metal)
                 } header: { Label("Studio & Macro Stack",systemImage:"square.stack.3d.up") } footer: {
-                    Text("Keep full frame restores edges from the first photo. Studio takes 4, 8 or 12 exposures, reduced to 3 in Low Power Mode or serious heat. Longer bursts suit still subjects. Metal uses more memory and falls back to CPU when unavailable.")
+                    Text("Wider sweep extends 5 and 7 frame Auto stacks. Keep full frame restores edges from the first photo. Studio takes 4, 8 or 12 exposures, reduced to 3 in Low Power Mode or serious heat. Longer bursts suit still subjects. Metal uses more memory and falls back to CPU when unavailable.")
                 }
                 Section {
                     Toggle("Handheld Macro",isOn:$handheld)
@@ -1223,13 +1278,17 @@ struct Lab:View {
                     status = "Loading \(urls.count+1) of \(picks.count)."
                     guard let data = try await item.loadTransferable(type:Data.self) else { throw Problem("Cannot load frame.") }
                     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                    try data.write(to:url); urls.append(url)
+                    urls.append(url)
+                    try await Task.detached { try data.write(to:url) }.value
                 }
                 status = "Aligning and blending."
                 let files = urls, count = stack ? 0 : columns
                 let url = try await Task.detached(priority:.userInitiated) { try Merge().run(files,columns:count) }.value
-                guard let src = CGImageSourceCreateWithURL(url as CFURL,nil),
-                      let cg = CGImageSourceCreateThumbnailAtIndex(src,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:1400] as CFDictionary) else { throw Problem("Cannot read output.") }
+                let cg = try await Task.detached(priority:.userInitiated) {
+                    guard let src = CGImageSourceCreateWithURL(url as CFURL,nil),
+                          let image = CGImageSourceCreateThumbnailAtIndex(src,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:1400] as CFDictionary) else { throw Problem("Cannot read output.") }
+                    return image
+                }.value
                 preview = UIImage(cgImage:cg); result = url; status = "Export before closing this sheet."
             } catch { status = error.localizedDescription }
         }

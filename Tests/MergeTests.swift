@@ -111,10 +111,20 @@ enum MergeTests {
         let dark = CIImage(color:CIColor(red:0.21,green:0.21,blue:0.21)).cropped(to:area)
         let bright = CIImage(color:.white).cropped(to:CGRect(x:416,y:0,width:96,height:320))
         let field = bright.composited(over:dark)
-        let developed = try engine.develop(field)
+        let developed = try engine.develop(field,look:.legacy)
         let a = try engine.plane(field,128,80)
         let b = try engine.plane(developed,128,80)
         let p = 40 * 128
+        let natural = try engine.plane(engine.develop(field),128,80)
+        let dim = try engine.plane(engine.develop(field,iso:3200),128,80)
+        let neutral = try engine.plane(engine.develop(field,look:.neutral),128,80)
+        precondition(neutral == a && natural[p+20] > a[p+20] && natural[p+20] < b[p+20])
+        precondition(dim[p+20] <= natural[p+20] && dim[p+20] >= a[p+20])
+        for look in RenderLook.allCases {
+            let render = try engine.develop(field,look:look)
+            let samples = try engine.plane(render,128,80)
+            precondition(render.extent == area && samples[p+118] >= 252)
+        }
         print("Shadow sample",a[p+20],b[p+20],"white",b[p+118])
         precondition(b[p+20] > a[p+20] + 9 && b[p+118] >= 252)
         let source = fixture(leftSharp:true)
@@ -202,7 +212,9 @@ enum MergeTests {
         // Odd dimensions force a partial final band. Compare every decoded
         // pixel including the boundaries against the native writer.
         let patchBounds = CGRect(x:3,y:7,width:751,height:537)
-        let bands = try engine.export(a,bounds:patchBounds)
+        let thumb = BandPreview()
+        let bands = try Merge(thumbnail:thumb).export(a,bounds:patchBounds)
+        precondition(thumb.image?.width == 751 && thumb.image?.height == 537)
         let native = try engine.export(a,bounds:patchBounds,streaming:false)
         defer { for url in [bands,native] { try? fm.removeItem(at:url) } }
         func decoded(_ url:URL) throws -> [UInt16] {
