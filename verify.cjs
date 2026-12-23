@@ -22,7 +22,7 @@ const names = type => ofType(type)[0].body.match(/[A-F0-9]{24}/g).map(id=>{
   assert.equal(ref.type,'PBXFileReference')
   return ref.body.match(/path = ([^;]+);/)[1]
 }).sort()
-const actual = fs.readdirSync('Source').filter(n=>n.endsWith('.swift')).sort()
+const actual = fs.readdirSync('Source').filter(n=>n.endsWith('.swift') || n.endsWith('.m')).sort()
 assert.deepEqual(names('PBXSourcesBuildPhase'),actual)
 assert.deepEqual(names('PBXResourcesBuildPhase'),['Assets.xcassets','register.js'])
 for(const key of ['NSCameraUsageDescription','NSPhotoLibraryAddUsageDescription','NSMicrophoneUsageDescription']){
@@ -48,5 +48,5 @@ const workflow=read('.github/workflows/ios.yml')
 for (const file of ['Tests/PlanTests.swift','Tests/MergeTests.swift','test.cjs','alignment.test.cjs','verify.cjs']){
  assert(fs.existsSync(file) && workflow.includes(file),'Missing CI input '+file)
 }
-console.log('Preflight passed: '+actual.length+' Swift sources, app scheme, resource, privacy keys, JavaScript globals and CI inputs.')
+console.log('Preflight passed: '+actual.length+' compiled sources, app scheme, resource, privacy keys, JavaScript globals and CI inputs.')
 

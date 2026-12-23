@@ -964,6 +964,7 @@ struct Finder: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { cancelTimer() }
+            if phase == .background || phase == .active { cam.setBackground(phase == .background) }
             if phase == .background { cam.light(0) }
             if phase == .background && cam.canCancelMacro { cam.cancelMacro() }
             if phase == .active && cam.lenses.isEmpty && cam.status.contains("Settings") &&

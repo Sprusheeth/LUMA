@@ -267,6 +267,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         sweep = job
         let megapixels = job.megapixels
         job.progress = { [weak self] step, total, blending, text in
+            if blending { self?.pauseForStill() }
             DispatchQueue.main.async { [weak self] in
                 self?.macroMegapixels = megapixels
                 if blending { self?.canCancelMacro = false }
@@ -691,7 +692,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 pendingPhoto = nil
                 processingError = nil
                 CaptureCheckpoint.mark(captureMode + " · capture")
-                photo.capturePhoto(with:settings,delegate:self)
+                if let reason = SubmitStill(photo,settings,self) {
+                    finish(captureMode + " · camera rejected settings · " + reason)
+                }
             }
         }
     }
@@ -699,7 +702,37 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let available = CaptureStore.firstPending() != nil
         DispatchQueue.main.async { self.hasRecovery = available }
     }
+    // Session-queue only. Free the live capture pipeline once the last
+    // delegate has finished, before registration, export and preview decode.
+    private var pausedForStill = false
+    private var backgrounded = false
+    private func pauseForStill() {
+        guard session.isRunning, !movie.isRecording, !pausedForStill else { return }
+        processingStill = true
+        pausedForStill = true
+        session.stopRunning()
+        DispatchQueue.main.async { self.torchLevel = 0 }
+    }
+    private func resumeStill() {
+        guard pausedForStill, !backgrounded else { return }
+        pausedForStill = false
+        if !session.isRunning { session.startRunning() }
+    }
+    private var processingStill = false
+    func setBackground(_ value:Bool) {
+        queue.async { [self] in
+            backgrounded = value
+            if !processingStill { resumeStill() }
+        }
+    }
     func finish(_ text:String) {
+        queue.async { [self] in
+            processingStill = false
+            resumeStill()
+            completeCapture(text)
+        }
+    }
+    private func completeCapture(_ text:String) {
         CaptureCheckpoint.clear()
         refreshRecovery()
         DispatchQueue.main.async { [self] in
@@ -743,6 +776,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             } catch {
                 // Even if local staging fails, try importing the original bytes directly.
             }
+            if !shot.proxy { pauseForStill() }
             notice(captureMode + " · saving original to Photos")
             submit(staged, bytes:shot.data, proxy:shot.proxy)
         }
@@ -1062,7 +1096,10 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
                         settings.photoQualityPrioritization = self.balanced ? .balanced : .quality
                         settings.maxPhotoDimensions = self.size
                         self.ticket = settings.uniqueID
-                        self.output.capturePhoto(with:settings,delegate:self)
+                        if let reason = SubmitStill(self.output,settings,self) {
+                            self.ticket = nil
+                            self.close(Problem("Camera rejected settings · " + reason))
+                        }
                     }
                 }
             }

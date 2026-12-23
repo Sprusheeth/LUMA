@@ -3,6 +3,7 @@ import ImageIO
 import JavaScriptCore
 import Foundation
 import Metal
+import zlib
 import os
 
 struct Problem: LocalizedError {
@@ -257,7 +258,7 @@ struct Merge {
                 result = tile.composited(over:result)
             }
         }
-        return try export(result,bounds:bounds)
+        return try export(result,bounds:bounds, streaming:false)
     }
 
     // Difference of Gaussians suppresses pixel noise and low-frequency shading.
@@ -491,15 +492,132 @@ struct Merge {
         return flip ? output.oriented(.downMirrored) : output
     }
 
-    func export(_ image: CIImage, bounds: CGRect) throws -> URL {
+    // One continuous zlib stream across scanlines. Render from the complete
+    // graph so Core Image sees neighbouring pixels at every strip boundary.
+    private func writeBands(_ image:CIImage, bounds:CGRect, url:URL) throws {
+        let w = Int(bounds.width), h = Int(bounds.height)
+        let failure = Problem("Could not write the full-resolution PNG.")
+        guard w > 0, h > 0, w <= 65536, h <= 65536, bounds == bounds.integral,
+              let icc = display.copyICCData() as Data?,
+              FileManager.default.createFile(atPath:url.path,contents:nil) else { throw failure }
+        let out = try FileHandle(forWritingTo:url)
+        defer { try? out.close() }
+        func word(_ n:Int) -> Data {
+            var v = UInt32(n).bigEndian
+            return withUnsafeBytes(of:&v) { Data($0) }
+        }
+        func chunk(_ name:String,_ payload:Data) throws {
+            let tag = Data(name.utf8)
+            var crc = tag.withUnsafeBytes { crc32(0,$0.bindMemory(to:Bytef.self).baseAddress,4) }
+            if !payload.isEmpty {
+                crc = payload.withUnsafeBytes { crc32(crc,$0.bindMemory(to:Bytef.self).baseAddress,uInt($0.count)) }
+            }
+            try out.write(contentsOf:word(payload.count))
+            try out.write(contentsOf:tag)
+            try out.write(contentsOf:payload)
+            try out.write(contentsOf:word(Int(crc)))
+        }
+        try out.write(contentsOf:Data([137,80,78,71,13,10,26,10]))
+        var header = word(w)
+        header.append(word(h))
+        header.append(contentsOf:[16,6,0,0,0])
+        try chunk("IHDR",header)
+        var length = compressBound(uLong(icc.count))
+        var profile = Data(count:Int(length))
+        let status = profile.withUnsafeMutableBytes { dst in
+            icc.withUnsafeBytes { src in
+                compress2(dst.bindMemory(to:Bytef.self).baseAddress,&length,
+                          src.bindMemory(to:Bytef.self).baseAddress,uLong(src.count),6)
+            }
+        }
+        guard status == Z_OK else { throw failure }
+        var color = Data("Display P3".utf8)
+        color.append(contentsOf:[0,0])
+        color.append(profile.prefix(Int(length)))
+        try chunk("iCCP",color)
+
+        var stream = z_stream()
+        guard deflateInit_(&stream,2,ZLIB_VERSION,Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw failure }
+        defer { deflateEnd(&stream) }
+        let bottom = CIImage(color:.white).cropped(to:CGRect(x:0,y:0,width:1,height:1))
+        var probe = [UInt16](repeating:0,count:8)
+        probe.withUnsafeMutableBytes {
+            ci.render(bottom.composited(over:CIImage(color:.black)),toBitmap:$0.baseAddress!,
+                      rowBytes:8,bounds:CGRect(x:0,y:0,width:1,height:2),format:.RGBA16,colorSpace:display)
+        }
+        guard abs(Int(probe[0])-Int(probe[4])) > 32768 else { throw failure }
+        let reverse = probe[0] > probe[4]
+        let rows = max(1,min(128,524288/w))
+        let strideBytes = w*8
+        for top in stride(from:0,to:h,by:rows) {
+            try Task.checkCancellation()
+            try checkPressure(bounds,bytesPerPixel:1)
+            try autoreleasepool {
+                let n = min(rows,h-top)
+                let area = CGRect(x:bounds.minX,y:bounds.maxY-CGFloat(top+n),width:bounds.width,height:CGFloat(n))
+                var pixels = [UInt16](repeating:0,count:n*w*4)
+                pixels.withUnsafeMutableBytes {
+                    ci.render(image,toBitmap:$0.baseAddress!,rowBytes:strideBytes,bounds:area,
+                              format:.RGBA16,colorSpace:display)
+                }
+                var scan = Data(count:n*(strideBytes+1))
+                try scan.withUnsafeMutableBytes { raw in
+                    let dst = raw.bindMemory(to:UInt8.self)
+                    for row in 0..<n {
+                        let start = (reverse ? n-1-row : row)*w*4
+                        let base = row*(strideBytes+1)
+                        dst[base] = 1 // PNG Sub, eight bytes per pixel
+                        for x in 0..<w {
+                            let offset = start+x*4
+                            let alpha = UInt32(pixels[offset+3])
+                            for k in 0..<4 {
+                                var value = UInt32(pixels[offset+k])
+                                if k < 3 && alpha > 0 && alpha < 65535 {
+                                    value = min(65535,(value*65535+alpha/2)/alpha)
+                                }
+                                let j = base+1+x*8+k*2
+                                dst[j] = UInt8(value >> 8) &- (x == 0 ? 0 : UInt8(pixels[offset+k-4] >> 8))
+                                dst[j+1] = UInt8(truncatingIfNeeded:value) &- (x == 0 ? 0 : UInt8(truncatingIfNeeded:pixels[offset+k-4]))
+                                pixels[offset+k] = UInt16(value)
+                            }
+                        }
+                    }
+                    stream.next_in = dst.baseAddress
+                    stream.avail_in = uInt(dst.count)
+                    defer { stream.next_in = nil }
+                    let last = top+n == h
+                    var output = Data(count:262144)
+                    while true {
+                        let code = output.withUnsafeMutableBytes { buf -> Int32 in
+                            stream.next_out = buf.bindMemory(to:Bytef.self).baseAddress
+                            stream.avail_out = uInt(buf.count)
+                            defer { stream.next_out = nil }
+                            return deflate(&stream,last ? Z_FINISH : Z_NO_FLUSH)
+                        }
+                        guard code == Z_OK || code == Z_STREAM_END else { throw failure }
+                        let used = output.count-Int(stream.avail_out)
+                        if used > 0 { try chunk("IDAT",output.prefix(used)) }
+                        if code == Z_STREAM_END || (!last && stream.avail_in == 0) { break }
+                    }
+                }
+            }
+        }
+        try chunk("IEND",Data())
+        try out.synchronize()
+    }
+
+    func export(_ image: CIImage, bounds: CGRect, streaming:Bool = true) throws -> URL {
         try Task.checkCancellation()
         ci.clearCaches()
-        try checkPressure(bounds, bytesPerPixel: 24)
+        try checkPressure(bounds, bytesPerPixel: streaming ? 10 : 24)
         defer { ci.clearCaches() }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("PHOTERYN-\(Int(bounds.width))x\(Int(bounds.height))-\(UUID().uuidString).png")
         do {
-            try ci.writePNGRepresentation(of: image.cropped(to: bounds), to: url,
-                                          format: .RGBA16, colorSpace: display)
+            if streaming {
+                try writeBands(image,bounds:bounds,url:url)
+            } else {
+                try ci.writePNGRepresentation(of:image.cropped(to:bounds),to:url,format:.RGBA16,colorSpace:display)
+            }
             try Task.checkCancellation()
             let options = [kCGImageSourceShouldCache:false] as CFDictionary
             guard let src = CGImageSourceCreateWithURL(url as CFURL, options),

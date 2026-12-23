@@ -199,6 +199,27 @@ enum MergeTests {
         defer { try? fm.removeItem(at: folder) }
         let js = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("Source/register.js")
         let a = fixture(leftSharp: true), b = fixture(leftSharp: false)
+        // Odd dimensions force a partial final band. Compare every decoded
+        // pixel including the boundaries against the native writer.
+        let patchBounds = CGRect(x:3,y:7,width:751,height:537)
+        let bands = try engine.export(a,bounds:patchBounds)
+        let native = try engine.export(a,bounds:patchBounds,streaming:false)
+        defer { for url in [bands,native] { try? fm.removeItem(at:url) } }
+        func decoded(_ url:URL) throws -> [UInt16] {
+            guard let im = CIImage(contentsOf:url), im.extent.size == patchBounds.size else {
+                throw Problem("PNG size or decode failure")
+            }
+            var samples = [UInt16](repeating:0,count:751*537*4)
+            samples.withUnsafeMutableBytes {
+                engine.ci.render(im,toBitmap:$0.baseAddress!,rowBytes:751*8,bounds:im.extent,
+                                 format:.RGBA16,colorSpace:p3)
+            }
+            return samples
+        }
+        let readback = try decoded(bands), expected = try decoded(native)
+        let worst = zip(readback,expected).reduce(0) { max($0,abs(Int($1.0)-Int($1.1))) }
+        precondition(worst <= 256,"Strip export mismatch: \(worst)")
+        print("Strip export maximum channel difference:",worst)
         let direct = try engine.fuse([a,b])
         if MTLCreateSystemDefaultDevice() != nil {
             for studio in [true,false] {
