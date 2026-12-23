@@ -679,7 +679,7 @@ struct Finder: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 12).padding(.vertical, 9)
             if cam.hasRecovery && !cam.busy && !cam.recording {
-                Button("Retry save") { cam.retrySave() }.frame(minHeight: 44)
+                Button("Retry pending save") { cam.retrySave() }.frame(minHeight: 44)
             }
             if needsSettings {
                 Button("Open Settings") {
@@ -1101,6 +1101,10 @@ private struct CameraSettings: View {
                             Text("PHOTERYN").font(.headline).tracking(1.5)
                             Text("Version " + CaptureEntry.buildLabel).font(.footnote.monospaced())
                                 .foregroundStyle(.secondary).textSelection(.enabled)
+                            if let step = CaptureCheckpoint.previous {
+                                Text("Last interrupted step\n" + step)
+                                    .font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
                         }
                     }.padding(.vertical,4)
                 }

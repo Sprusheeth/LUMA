@@ -1,5 +1,6 @@
 import AVFoundation
 import Photos
+import os
 import SwiftUI
 import ImageIO
 import UniformTypeIdentifiers
@@ -37,6 +38,21 @@ struct MovieProfile: Hashable {
 
 // Stage the exact bytes until PhotoKit confirms ingestion. Keep pending captures
 // private and out of iCloud device backups. A macro's JPEG and PNG share a stem.
+enum CaptureCheckpoint {
+    private static let key = "photeryn.activeStep"
+    static let previous = UserDefaults.standard.string(forKey:key)
+
+    static func mark(_ step:String) {
+        _ = previous
+        UserDefaults.standard.set(CaptureEntry.buildLabel + " · " + step, forKey:key)
+    }
+
+    static func clear() {
+        _ = previous
+        UserDefaults.standard.removeObject(forKey:key)
+    }
+}
+
 private enum CaptureStore {
     static var directory: URL {
         URL.applicationSupportDirectory.appendingPathComponent("PendingCaptures", isDirectory: true)
@@ -122,7 +138,16 @@ struct CaptureEntry: Codable, Identifiable {
         try folder.setResourceValues(flags)
         try JSONEncoder().encode(self).write(to:path(".json"),options:.atomic)
         func preview(_ file:URL?, _ name:String) throws {
-            guard let file, let src = CGImageSourceCreateWithURL(file as CFURL,nil),
+            guard let file else { return }
+            if file.pathExtension == "png",
+               let source = CGImageSourceCreateWithURL(file as CFURL,[kCGImageSourceShouldCache:false] as CFDictionary),
+               let info = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
+               let w = info[kCGImagePropertyPixelWidth] as? Int,
+               let h = info[kCGImagePropertyPixelHeight] as? Int {
+                try Merge.checkBudget(pixels:Double(w) * Double(h), bytesPerPixel:12,
+                                      available:Double(os_proc_available_memory()))
+            }
+            guard let src = CGImageSourceCreateWithURL(file as CFURL,[kCGImageSourceShouldCache:false] as CFDictionary),
                   let image = CGImageSourceCreateThumbnailAtIndex(src,0,[
                     kCGImageSourceCreateThumbnailFromImageAlways:true,
                     kCGImageSourceCreateThumbnailWithTransform:true,
@@ -130,8 +155,8 @@ struct CaptureEntry: Codable, Identifiable {
                   let bytes = UIImage(cgImage:image).jpegData(compressionQuality:0.94) else { return }
             try bytes.write(to:path(name),options:.atomic)
         }
-        try preview(result,".jpg")
-        try preview(original,"-original.jpg")
+        try autoreleasepool { try preview(original,"-original.jpg") }
+        try autoreleasepool { try preview(result,".jpg") }
     }
 }
 
@@ -243,6 +268,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             job.bracket = bracket
         }
         captureMode = studio ? "Studio" : "Macro Stack"
+        CaptureCheckpoint.mark(captureMode + " · capture")
         alignOutput(photo)
         sweep = job
         let megapixels = job.megapixels
@@ -259,13 +285,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         job.done = { [weak self] result in
             guard let self else { return }
             let report = self.sweep?.report
+            let reason = self.sweep?.fallbackReason
             self.sweep = nil
             switch result {
             case .failure(let error):
                 self.finish(error.localizedDescription)
             case .success(let url):
                 self.notice("Saving stack to Photos.")
-                self.submit(url,report:report)
+                self.submit(url,report:report,reason:reason)
             }
         }
         let recent = focusTapTime.map { ProcessInfo.processInfo.systemUptime - $0 < 6 } ?? false
@@ -669,6 +696,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 }
                 pendingPhoto = nil
                 processingError = nil
+                CaptureCheckpoint.mark(captureMode + " · capture")
                 photo.capturePhoto(with:settings,delegate:self)
             }
         }
@@ -678,6 +706,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         DispatchQueue.main.async { self.hasRecovery = available }
     }
     func finish(_ text:String) {
+        CaptureCheckpoint.clear()
         refreshRecovery()
         DispatchQueue.main.async { [self] in
             macroStep = 0; macroTotal = 0; macroBlending = false
@@ -724,12 +753,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 submit(staged, bytes:shot.data, proxy:shot.proxy)
                 return
             }
+            CaptureCheckpoint.mark(captureMode + " · Detail")
             notice("Developing Detail…")
             let original = staged
             DispatchQueue.global(qos:.userInitiated).async { [self] in
-                let developed = autoreleasepool { try? Merge().developPhoto(shot.data) }
+                let result = autoreleasepool { Result { try Merge().developPhoto(shot.data) } }
                 queue.async { [self] in
-                    submit(original,bytes:shot.data,companion:developed,missed:developed == nil)
+                    switch result {
+                    case .success(let url): submit(original,bytes:shot.data,companion:url)
+                    case .failure(let error): submit(original,bytes:shot.data,missed:true,reason:error.localizedDescription)
+                    }
                 }
             }
         }
@@ -770,7 +803,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
     private func submit(_ url:URL?, bytes:Data? = nil, proxy:Bool = false, companion:URL? = nil,
-                        missed:Bool = false, retry:Bool = false, report:StackReport? = nil) {
+                        missed:Bool = false, retry:Bool = false, report:StackReport? = nil, reason:String? = nil) {
         let isMovie = url?.pathExtension == "mov"
         let pixels: String
         if proxy || isMovie { pixels = "" }
@@ -790,10 +823,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         else if stack { note = (detailEnabled ? "Detail" : "Neutral") + " · P3 PNG" + (source == nil ? "" : " + first JPEG") }
         else if proxy { note = requested + " · final size in Photos" }
         else { note = requested + (companion != nil ? " + Detail PNG" : (missed ? " · original only" : "")) }
-        let details = note + (report.map { "\n" + $0.note } ?? "")
+        let details = note + (reason.map { "\n" + $0 } ?? "") + (report.map { "\n" + $0.note } ?? "")
         let entry = CaptureEntry(id:UUID(),date:Date(),mode:kind,note:details,size:pixels,version:CaptureEntry.buildLabel)
         let ext = bytes.flatMap { CGImageSourceCreateWithData($0 as CFData,nil) }
             .flatMap { CGImageSourceGetType($0) }.flatMap { UTType($0 as String)?.preferredFilenameExtension }
+        if !isMovie { CaptureCheckpoint.mark(kind + " · saving to Photos") }
         PHPhotoLibrary.shared().performChanges({
             func options(_ suffix:String) -> PHAssetResourceCreationOptions {
                 let value = PHAssetResourceCreationOptions()
@@ -820,6 +854,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     self.lastDimensions = pixels
                     self.lastCapture = kind + " · " + note
                 }
+                if !isMovie { CaptureCheckpoint.mark(kind + " · saved to Photos, building Gallery preview") }
                 var suffix = pixels.isEmpty ? "" : " · \(pixels)"
                 do {
                     try autoreleasepool {
@@ -834,10 +869,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 else if missed { message = "Detail skipped. Saved original" }
                 else if companion != nil { message = "Saved Detail + original" }
                 else { message = source == nil ? "Saved to Photos" : "Saved stack + original" }
-                finish(message + (report.map { " · " + $0.summary } ?? "") + suffix)
+                finish(message + (reason.map { " · " + $0 } ?? "") + (report.map { " · " + $0.summary } ?? "") + suffix)
             } else if companion != nil {
                 // PhotoKit batches are atomic. Retry the unmodified original alone.
-                queue.async { self.submit(url,bytes:bytes,missed:true) }
+                queue.async { self.submit(url,bytes:bytes,missed:true,reason:"Photos could not import the Detail pair.") }
             } else if let url, url.deletingLastPathComponent().path == CaptureStore.directory.path {
                 finish(proxy ? "Proxy pending. Retry now before processing files expire." : "Save failed. Local copy available to retry.")
             } else { finish(error?.localizedDescription ?? "Could not save this capture.") }
@@ -858,6 +893,7 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
     var megapixels: Int { Int((Double(size.width) * Double(size.height) / 1e6).rounded()) }
     private let balanced: Bool
     private(set) var report: StackReport?
+    private(set) var fallbackReason: String?
     var bracket: [Float]?
     private var positions: [Float] = []
     private var frames: [URL] = []
@@ -959,6 +995,12 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
         }
         let index = frames.count
         guard index < positions.count else { close(nil); return }
+        if index > 0 {
+            do {
+                try Merge.checkBudget(pixels:Double(size.width) * Double(size.height), bytesPerPixel:8,
+                                      available:Double(os_proc_available_memory()))
+            } catch { close(error); return }
+        }
         progress?(index+1, positions.count, false, "Hold still · \(index+1) of \(positions.count)")
         queue.asyncAfter(deadline:.now()+45) { [weak self] in
             guard let self, !self.ended, self.frames.count == index else { return }
@@ -1027,11 +1069,12 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
             cleanup()
             if let anchor = inputs.first {
                 if cancelledByUser { try? FileManager.default.removeItem(at:anchor) }
-                else { done?(.success(anchor)); return }
+                else { fallbackReason = error.localizedDescription; done?(.success(anchor)); return }
             }
             done?(.failure(error)); return
         }
         guard let anchor = inputs.first else { done?(.failure(Problem("Missing focus frame."))); return }
+        CaptureCheckpoint.mark(studio ? "Studio · registration" : "Macro · registration")
         progress?(0, inputs.count, true, studio ? "Averaging exposures." : "Blending focus stack.")
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             var accepted = [Int]()
@@ -1049,8 +1092,8 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
                     let composite = try Merge().run(inputs, columns:0, studio:self.studio,
                                                     enhance:detailEnabled, positions:self.studio ? nil : targets,
                                                     fullFrame:full, metal:metal,
-                                                    onReport:{ diagnostics = $0 },
-                                                    onAligned:{ accepted = $0 })
+                                                    onReport:{ diagnostics = $0; CaptureCheckpoint.mark(self.studio ? "Studio · rendering" : "Macro · rendering") },
+                                                    onAligned:{ accepted = $0; CaptureCheckpoint.mark(self.studio ? "Studio · fusion" : "Macro · fusion") })
                     defer { try? FileManager.default.removeItem(at:composite) }
                     let staged = anchor.deletingPathExtension().appendingPathExtension("png")
                     try FileManager.default.moveItem(at:composite,to:staged)
@@ -1067,7 +1110,8 @@ private final class FocusSweep: NSObject, AVCapturePhotoCaptureDelegate {
                 if case .success = result {
                     report = StackReport(targets:targets, aligned:indices, studio:studio, balanced:balanced, processing:summary)
                 }
-                if case .failure = result, FileManager.default.fileExists(atPath:anchor.path) {
+                if case .failure(let error) = result, FileManager.default.fileExists(atPath:anchor.path) {
+                    fallbackReason = error.localizedDescription
                     done?(.success(anchor))
                 } else { done?(result) }
             }

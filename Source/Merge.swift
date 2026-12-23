@@ -14,11 +14,34 @@ struct Problem: LocalizedError {
 struct Merge {
     // Keep scene colours in wide gamut until SDR output. Only registration,
     // focus scores and motion confidence are reduced to eight bits.
-    let ci = CIContext(options: [
+    // Limit Core Image render intermediates independently of Metal fusion.
+    let ci: CIContext = {
+        var options: [CIContextOption: Any] = [
         .cacheIntermediates: false,
         .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!,
         .workingFormat: NSNumber(value: CIFormat.RGBAh.rawValue)
-    ])
+        ]
+        if #available(iOS 18.0, macOS 15.0, *) { options[.memoryTarget] = 256 }
+        return CIContext(options: options)
+    }()
+
+    static func checkBudget(pixels: Double, bytesPerPixel: Double, available: Double) throws {
+        guard pixels.isFinite, pixels > 0,
+              available > pixels * bytesPerPixel + 192_000_000 else {
+            throw Problem("Low memory. Close other apps or choose a smaller capture.")
+        }
+    }
+
+    private func checkPressure(_ bounds: CGRect, bytesPerPixel: Double) throws {
+        #if os(iOS)
+        try Self.checkBudget(pixels: Double(bounds.width * bounds.height),
+                             bytesPerPixel: bytesPerPixel, available: Double(os_proc_available_memory()))
+        if ProcessInfo.processInfo.thermalState == .critical {
+            throw Problem("Phone too warm. Let it cool before processing.")
+        }
+        #endif
+    }
+
     private let display = CGColorSpace(name: CGColorSpace.displayP3)!
     let gray = CGColorSpaceCreateDeviceGray()
 
@@ -41,7 +64,9 @@ struct Merge {
     // x the gain is 1 + (2^ev - 1)(1-x)^3, with unit gain at white.
     func develop(_ image: CIImage, studio: Bool = false) throws -> CIImage {
         let bounds = image.extent
-        let sample = try plane(image,128,96).sorted()
+        try checkPressure(bounds, bytesPerPixel: 12)
+        let sample = try autoreleasepool { try plane(image,128,96).sorted() }
+        ci.clearCaches()
         let median = Double(sample[sample.count / 2])
         // The darker subject may occupy only a small part of a bright scene.
         let low = Double(sample[sample.count / (studio ? 10 : 5)])
@@ -128,6 +153,7 @@ struct Merge {
                   im.extent.width <= inputLimit.width, im.extent.height <= inputLimit.height else {
                 throw Problem("Use images at least 128 pixels per side within this device's rendering limits.")
             }
+            try checkPressure(im.extent, bytesPerPixel: 8)
             return im.transformed(by: .init(translationX: -im.extent.minX,y: -im.extent.minY))
         }
         if columns == 0 {
@@ -293,7 +319,13 @@ struct Merge {
         }
         let width = Int(extent.width), height = Int(extent.height)
         let rowBytes = width * 8
-        let stripHeight = max(1, 262_144 / width)
+        let stripHeight = max(1, 131_072 / width)
+        // Scratch holds two reference samples and four floats per pixel.
+        let temp = FileManager.default.temporaryDirectory
+        if let free = try? temp.resourceValues(forKeys:[.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+           Double(free) < Double(width * height) * 32 + 128_000_000 {
+            throw Problem("Not enough free storage for stack processing.")
+        }
         // Core Image's Y axis points up. Check bitmap row order once so a
         // strip's bytes land in the same place as in a whole-frame render.
         let bottom = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
@@ -356,6 +388,7 @@ struct Merge {
                 let blurred = frame.clampedToExtent().applyingGaussianBlur(sigma:sigma).cropped(to:extent)
                 for y in stride(from:0, to:height, by:stripHeight) {
                     try Task.checkCancellation()
+                    try checkPressure(extent, bytesPerPixel: 1)
                     try autoreleasepool {
                         let rows = min(stripHeight, height - y)
                         let bounds = CGRect(x:0, y:y, width:width, height:rows)
@@ -460,15 +493,21 @@ struct Merge {
 
     func export(_ image: CIImage, bounds: CGRect) throws -> URL {
         try Task.checkCancellation()
+        ci.clearCaches()
+        try checkPressure(bounds, bytesPerPixel: 24)
+        defer { ci.clearCaches() }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("PHOTERYN-\(Int(bounds.width))x\(Int(bounds.height))-\(UUID().uuidString).png")
         do {
             try ci.writePNGRepresentation(of: image.cropped(to: bounds), to: url,
                                           format: .RGBA16, colorSpace: display)
             try Task.checkCancellation()
-            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let file = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  file.bitsPerComponent == 16, file.width == Int(bounds.width),
-                  file.height == Int(bounds.height) else {
+            let options = [kCGImageSourceShouldCache:false] as CFDictionary
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, options),
+                  CGImageSourceGetStatus(src) == .statusComplete,
+                  let info = CGImageSourceCopyPropertiesAtIndex(src, 0, options) as? [CFString:Any],
+                  info[kCGImagePropertyDepth] as? Int == 16,
+                  info[kCGImagePropertyPixelWidth] as? Int == Int(bounds.width),
+                  info[kCGImagePropertyPixelHeight] as? Int == Int(bounds.height) else {
                 throw Problem("Could not verify the 16-bit PNG. Check available storage.")
             }
             return url

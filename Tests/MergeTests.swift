@@ -184,6 +184,11 @@ enum MergeTests {
     }
 
     static func main() throws {
+        try Merge.checkBudget(pixels: 48_771_072, bytesPerPixel: 24, available: 2_000_000_000)
+        do {
+            try Merge.checkBudget(pixels: 48_771_072, bytesPerPixel: 24, available: 800_000_000)
+            preconditionFailure("Low-memory export must fail before rendering")
+        } catch is Problem { }
         try verifyDetail()
         try verifyFocusMotion()
         try verifyStudioTone()
