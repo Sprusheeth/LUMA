@@ -1,5 +1,19 @@
 import Foundation
 
+enum NativeSize {
+    static func tier(_ pixels:Int) -> String? {
+        switch pixels {
+        case 11_000_000...13_000_000: return "12 MP"
+        case 23_000_000...25_000_000: return "24 MP"
+        case 47_000_000...50_000_000: return "48 MP"
+        default: return nil
+        }
+    }
+    static func title(_ pixels:Int) -> String {
+        String(format:"%.2f MP",Double(pixels)/1_000_000)
+    }
+}
+
 // A conservative starting policy. Only a device comparison can calibrate it.
 enum CapturePolicy {
     static func preferDetail(seconds: Double, iso: Float, flash: String) -> Bool {

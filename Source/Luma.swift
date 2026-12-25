@@ -201,8 +201,22 @@ private struct FinderBounds: PreferenceKey {
     }
 }
 
+private struct PhotoSizes: View {
+    @ObservedObject var camera:Camera
+    var body: some View {
+        Picker("Photo resolution",selection:$camera.resolution) {
+            Text("Maximum").tag("Maximum")
+            ForEach(["12 MP","24 MP","48 MP"],id:\.self) { tier in
+                if let label = camera.sizes[tier] { Text(label).tag(tier) }
+            }
+            Text("Auto by light").tag("Auto")
+            Text("Balanced").tag("Balanced")
+        }
+    }
+}
+
 struct Finder: View {
-    @AppStorage("photeryn.fillFinder") private var fillFinder = true
+    @AppStorage("photeryn.cropPreview15") private var fillFinder = false
     private var immersive: Bool { fillFinder && !gate }
     @State private var gate = false
     @State private var showControls = false
@@ -228,10 +242,11 @@ struct Finder: View {
     @State private var lab = false
     @State private var page = 0
     @AppStorage("photeryn.detail") private var detail = true
-    @State private var previousDetail = true
+    @AppStorage("photeryn.singleDetail15") private var singleDetail = false
+    @State private var previousSize = ""
     private func openTools(_ index:Int) {
         if cam.torchLevel > 0 { cam.light(0) }
-        previousDetail = detail
+        previousSize = cam.resolution
         page = index
         lab = true
     }
@@ -283,19 +298,23 @@ struct Finder: View {
     }
     private var animation: Animation? { reduceMotion ? nil : .snappy(duration: 0.24) }
     private var captureInfo: String {
-        if gate && !cam.video { return guide.rawValue + " · " + (raw ? "RAW" : (cam.manualExposure ? "M" : "MAX")) }
+        if gate && !cam.video { return guide.rawValue + " · " + (raw ? "RAW" : (cam.manualExposure ? "M" : (cam.resolution == "Maximum" ? "MAX" : cam.resolution))) }
         if studio { return "AVG  ·  PNG" }
         if macro && stack { return "STACK  ·  PNG" }
-        if cam.video { return cam.maximum }
+        if cam.video { return cam.maximum.replacingOccurrences(of:"4:3 ",with:"") }
         if raw { return format }
         return "\(format)  ·  \(cam.manualExposure ? "M" : (cam.resolution == "Maximum" ? "MAX" : cam.resolution.uppercased()))"
     }
 
     @ViewBuilder private var movieSettings: some View {
-        ForEach([false,true],id: \.self) { hdr in
-            let available = cam.profiles.filter { $0.hdr == hdr }
+        ForEach(["SDR","HDR · HLG","Open Gate · 4:3","ProRes · 422"],id:\.self) { group in
+            let available = cam.profiles.filter { item in
+                if item.pro { return group == "ProRes · 422" }
+                if item.full { return group == "Open Gate · 4:3" }
+                return group == (item.hdr ? "HDR · HLG" : "SDR")
+            }
             if !available.isEmpty {
-                Menu(hdr ? "HDR / HLG 10-bit" : "SDR") {
+                Menu(group) {
                     ForEach(available, id: \.self) { profile in
                         Button {
                             guard let selected, !frozen, profile != cam.profile else { return }
@@ -315,7 +334,21 @@ struct Finder: View {
                 Text(name).tag(name)
             }
         }
-        Text("Changing video format resets manual controls.")
+        if let profile = cam.profile, !profile.hdr && !profile.pro {
+            Menu(cam.bitrate == 0 ? "Bitrate · Auto" : "Bitrate · \(cam.bitrate) Mbps") {
+                ForEach([0,12,25,50,75,100,150,200],id:\.self) { rate in
+                    Button {
+                        cam.chooseRate(rate)
+                        adjusted.removeAll()
+                        key = ""
+                    } label: {
+                        let name = rate == 0 ? "Automatic" : "\(rate) Mbps target"
+                        if rate == cam.bitrate { Label(name,systemImage:"checkmark") } else { Text(name) }
+                    }
+                }
+            }
+        }
+        Text("Changing format resets manual controls and bitrate. 4:3 uses the camera’s advertised frame. ProRes requires a supported lens and format.")
     }
 
     private var bar: some View {
@@ -367,7 +400,7 @@ struct Finder: View {
             Spacer(minLength: 0)
             if !cam.video && (stacking || !raw) {
                 ViewThatFits(in:.horizontal) {
-                    Text(detail ? look.uppercased() : (stacking ? "STACK" : "ORIGINAL"))
+                    Text((stacking ? detail : (singleDetail && cam.resolution != "24 MP")) ? look.uppercased() : (stacking ? "STACK" : "ORIGINAL"))
                         .font(.system(size:10,weight:.bold,design:.monospaced)).tracking(1.2)
                         .foregroundStyle(detail ? Color.signal : Color.ivory).fixedSize()
                     Color.clear.frame(width:0,height:0)
@@ -387,13 +420,9 @@ struct Finder: View {
                     Picker("Format", selection: $format) {
                         ForEach(cam.formats, id: \.self) { Text($0) }
                     }
-                    if gate && !raw && !cam.manualExposure { Text("Maximum · up to \(cam.maximum)") }
-                    else if !raw && !cam.manualExposure {
-                        Picker("Photo resolution", selection: $cam.resolution) {
-                            Text("Auto by light").tag("Auto")
-                            Text("Balanced").tag("Balanced")
-                            Text("Maximum · up to \(cam.maximum)").tag("Maximum")
-                        }
+                    if !raw && !cam.manualExposure {
+                        PhotoSizes(camera:cam)
+                        if cam.resolution == "24 MP" { Text("Deferred · final image in Photos") }
                     } else {
                         Text(raw ? "RAW dimensions depend on this lens." : "Manual exposure prioritizes shutter speed and ISO.")
                     }
@@ -406,7 +435,7 @@ struct Finder: View {
                 }
                 if macro && stack { Text("Automatic focus stack · Ultra Wide") }
                 if studio { Text("Frame averaging · Main") }
-                if cam.video { Text("Video · \(cam.maximum)") }
+                if cam.video { Text("Video · \(cam.maximum) · \(cam.codec)") }
             } label: {
                 HStack(spacing: 6) {
                     Text(captureInfo).font(.system(size: 12, weight: .semibold, design: .monospaced))
@@ -419,7 +448,7 @@ struct Finder: View {
                 Button { openTools(2) } label: { Label("Settings",systemImage:"gearshape") }
                 Button { openTools(1) } label: { Label("Merge Lab",systemImage:"square.stack.3d.up") }
                 if !gate {
-                    Toggle(isOn:$fillFinder) { Label("Fill screen · preview only",systemImage:"viewfinder") }
+                    Toggle(isOn:$fillFinder) { Label("Crop preview to fill screen",systemImage:"viewfinder") }
                 }
                 Toggle(isOn: $grid) { Label("Grid", systemImage: "grid") }
                 Toggle(isOn: $level) { Label("Horizon level", systemImage: "level") }
@@ -732,8 +761,8 @@ struct Finder: View {
     // Only the preview gravity changes. Capture dimensions and lens zoom stay untouched.
     private func liveImage(_ proxy: GeometryProxy, _ anchor: Anchor<CGRect>?) -> some View {
         let screen = CGRect(origin:.zero,size:proxy.size)
-        let rect = immersive ? screen : (anchor.map { proxy[$0] } ?? screen)
-        let ratio: CGFloat = cam.video ? 16.0/9.0 : 4.0/3.0
+        let rect = gate ? (anchor.map { proxy[$0] } ?? screen) : screen
+        let ratio: CGFloat = cam.video ? (cam.profile?.aspect ?? 16.0/9.0) : 4.0/3.0
         let aspect = screen.width > screen.height ? ratio : 1 / ratio
         let width = immersive ? rect.width : min(rect.width,rect.height * aspect)
         let height = immersive ? rect.height : width / aspect
@@ -754,7 +783,7 @@ struct Finder: View {
                 }.frame(width:width,height:height).allowsHitTesting(false)
             }
             .overlay {
-                if immersive {
+                if !gate {
                     LinearGradient(stops:[
                         .init(color:.black.opacity(0.60),location:0),
                         .init(color:.clear,location:0.22),
@@ -1025,7 +1054,7 @@ struct Finder: View {
         .sensoryFeedback(.selection, trigger: mode)
         .sensoryFeedback(.selection, trigger: key)
         .sheet(isPresented:$lab,onDismiss:{
-            if previousDetail != detail, !cam.video, !stacking, let selected {
+            if previousSize != cam.resolution, !cam.video, !stacking, let selected {
                 key = ""
                 adjusted.removeAll()
                 cam.configure(selected,false,false,closeUp:macro)
@@ -1038,6 +1067,13 @@ struct Finder: View {
             }.tint(.signal)
         }
         .onAppear { if cam.lenses.isEmpty { cam.start() } }
+        .onChange(of:cam.resolution) { _,_ in
+            if !lab, cam.ready, !cam.video, !stacking, let selected {
+                key = ""
+                adjusted.removeAll()
+                cam.configure(selected,false,false,closeUp:macro)
+            }
+        }
         .onChange(of: cam.ready) { _, ready in
             if ready && !cam.video && !stacking && !cam.formats.contains(format) {
                 format = cam.formats.first ?? "JPEG"
@@ -1190,9 +1226,10 @@ private struct Gallery: View {
 }
 
 private struct CameraSettings: View {
-    @AppStorage("photeryn.fillFinder") private var fillFinder = true
+    @AppStorage("photeryn.cropPreview15") private var fillFinder = false
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var camera: Camera
+    @AppStorage("photeryn.captureLog") private var captureLog = ""
     @AppStorage("photeryn.look") private var look = RenderLook.natural.rawValue
     @AppStorage("photeryn.wideSweep") private var wideSweep = false
     @AppStorage("photeryn.fullFrame") private var fullFrame = true
@@ -1200,6 +1237,7 @@ private struct CameraSettings: View {
     @AppStorage("photeryn.studioCount") private var studioCount = 4
     @AppStorage("photeryn.handheld") private var handheld = false
     @AppStorage("photeryn.detail") private var detail = true
+    @AppStorage("photeryn.singleDetail15") private var singleDetail = false
     @AppStorage("photeryn.history") private var history = true
     @AppStorage("photeryn.planes") private var planes = 9
     @AppStorage("photeryn.keepAnchor") private var keep = true
@@ -1223,19 +1261,25 @@ private struct CameraSettings: View {
                     }.padding(.vertical,4)
                 }
                 Section {
-                    Picker("Photo resolution", selection:$camera.resolution) {
-                        Text("Maximum").tag("Maximum")
-                        Text("Auto by light").tag("Auto")
-                        Text("Balanced").tag("Balanced")
+                    NavigationLink("Capture log") {
+                        ScrollView {
+                            Text(captureLog).font(.caption.monospaced()).textSelection(.enabled).padding()
+                        }.navigationTitle("Capture log").toolbar {
+                            ShareLink(item:captureLog) { Image(systemName:"square.and.arrow.up") }
+                        }
                     }
-                    Toggle("Detail processing",isOn:$detail)
-                    if detail {
+                }
+                Section {
+                    if !camera.video && !camera.sizes.isEmpty { PhotoSizes(camera:camera) }
+                    Toggle("Extra Detail PNG · single shots",isOn:$singleDetail)
+                    Toggle("Develop stacks",isOn:$detail)
+                    if detail || singleDetail {
                         Picker("Colour",selection:$look) {
                             ForEach(RenderLook.allCases,id:\.rawValue) { Text($0.rawValue).tag($0.rawValue) }
                         }
                     }
                 } header: { Text("Image quality") } footer: {
-                    Text("Natural adjusts shadows and texture with ISO. Neutral skips both. Legacy uses Build 12 processing. Photo and Macro Single save the original plus a 16-bit SDR PNG for JPEG or HEIF. RAW stays untouched. Turn Detail off to allow deferred delivery. Maximum requests the largest eligible size.")
+                    Text("Single shots save the native file directly. Optional Detail adds a slower 16-bit PNG for HEIF and JPEG. 24 MP uses deferred processing in Photos without a second PNG. Maximum requests the largest eligible size. Light, zoom and flash can affect delivery. RAW, manual exposure and stacks use separate size limits.")
                 }
                 Section {
                     Toggle("Keep full frame",isOn:$fullFrame)
@@ -1264,11 +1308,11 @@ private struct CameraSettings: View {
                     Text("Stacks can keep the first exposure alongside the result. Large captures need temporary disk space. Gallery keeps local previews and capture notes until removed, even if you delete the photo in Photos.")
                 }
                 Section {
-                    Toggle("Fill screen",isOn:$fillFinder)
+                    Toggle("Crop preview to fill screen",isOn:$fillFinder)
                     Toggle("Grid",isOn:$grid)
                     Toggle("Horizon level",isOn:$level)
                 } header: { Text("Viewfinder") } footer: {
-                    Text("Fill screen crops only the live preview. Turn it off to see the full camera frame. Open Gate always shows the full frame for accurate guides.")
+                    Text("The whole camera frame is visible by default. Cropping fills the display without changing the saved image. Open Gate guides use the complete frame.")
                 }
                 Section {
                     if let url = URL(string:UIApplication.openSettingsURLString) {

@@ -3,6 +3,12 @@ import Foundation
 @main
 enum PlanTests {
     static func main() {
+        precondition(NativeSize.tier(4032*3024) == "12 MP")
+        precondition(NativeSize.tier(5712*4284) == "24 MP")
+        precondition(NativeSize.tier(7984*5988) == "48 MP")
+        precondition(NativeSize.tier(8064*6048) == "48 MP")
+        precondition(NativeSize.tier(3840*2160) == nil)
+        precondition(NativeSize.title(8064*6048).hasPrefix("48.77"))
         for center: Float in [0,0.5,1] {
             let standard = SweepPlan(center:center, exposureSeconds:0.005, iso:100, constrained:false)
             let wide = SweepPlan(center:center, exposureSeconds:0.005, iso:100, constrained:false, wide:true)
