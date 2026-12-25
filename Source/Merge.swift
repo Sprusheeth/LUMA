@@ -73,7 +73,11 @@ private final class PNGBlock: @unchecked Sendable {
 
 struct Merge {
     private let thumbnail: BandPreview?
-    init(thumbnail: BandPreview? = nil) { self.thumbnail = thumbnail }
+    private let onExport: ((Int)->Void)?
+    init(thumbnail: BandPreview? = nil, onExport: ((Int)->Void)? = nil) {
+        self.thumbnail = thumbnail
+        self.onExport = onExport
+    }
     var ci: CIContext { Self.sharedContext }
     private func sensitivity(_ image: CIImage) -> Double {
         let exif = image.properties[kCGImagePropertyExifDictionary as String] as? [String:Any]
@@ -638,7 +642,13 @@ struct Merge {
         let tw = (w+step-1)/step, th = (h+step-1)/step
         var small = [UInt8]()
         if thumbnail != nil { small.reserveCapacity(tw*th*4) }
+        var lastPercent = -5
         for top in stride(from:0,to:h,by:rows) {
+            let percent = (100*top)/h
+            if percent >= lastPercent+5 {
+                lastPercent = percent
+                onExport?(percent)
+            }
             try Task.checkCancellation()
             try checkPressure(bounds,bytesPerPixel:1)
             try autoreleasepool {
@@ -689,6 +699,7 @@ struct Merge {
         try chunk("IDAT",word(Int(checksum)))
         try chunk("IEND",Data())
         try out.synchronize()
+        onExport?(100)
         thumbnail?.finish(small,width:tw,height:th,space:display)
     }
 

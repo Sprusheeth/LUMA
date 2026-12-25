@@ -215,11 +215,31 @@ private struct PhotoSizes: View {
     }
 }
 
+private struct ExposureScale: View {
+    let offset:Double
+    var body:some View {
+        Canvas { context,size in
+            let width = max(0,size.width - 10)
+            for i in 0...24 {
+                let x = 5 + width * CGFloat(i)/24
+                let length:CGFloat = i == 12 ? 10 : (i.isMultiple(of:4) ? 7 : 3)
+                context.fill(Path(CGRect(x:x,y:10-length,width:1,height:length)),
+                             with:.color(.white.opacity(i == 12 ? 0.95 : 0.42)))
+            }
+            if offset.isFinite {
+                let x = 5 + width * CGFloat(min(3,max(-3,offset)) + 3)/6
+                context.fill(Path(CGRect(x:x-1.5,y:0,width:3,height:10)),with:.color(.signal))
+            }
+        }.frame(height:10).accessibilityLabel("Exposure target offset")
+            .accessibilityValue(String(format:"%+.1f EV",offset))
+    }
+}
+
 struct Finder: View {
     @AppStorage("photeryn.cropPreview15") private var fillFinder = false
     private var immersive: Bool { fillFinder && !gate }
     @State private var gate = false
-    @State private var showControls = false
+    @AppStorage("photeryn.instruments") private var showControls = true
     @State private var loupe = false
     @AppStorage("photeryn.history") private var showHistory = true
     @AppStorage("photeryn.look") private var look = RenderLook.natural.rawValue
@@ -255,7 +275,7 @@ struct Finder: View {
     @State private var timer: Task<Void, Never>?
     @State private var started: Date?
 
-    private var frozen: Bool { !cam.ready || cam.busy || cam.recording || remaining > 0 }
+    private var frozen: Bool { !cam.ready || cam.recoveryPreview || cam.busy || cam.recording || remaining > 0 }
     private var selected: AVCaptureDevice? { cam.lenses.first { $0.uniqueID == cam.selected } }
     private var mainLens: AVCaptureDevice? {
         cam.lenses.first { $0.position == .back && $0.deviceType == .builtInWideAngleCamera }
@@ -585,43 +605,62 @@ struct Finder: View {
         }
     }
 
-    private func readout(_ setting: String) -> String {
-        let automatic = setting == "Time" || setting == "ISO" ? !cam.manualExposure :
-            (setting == "Focus" || setting == "WB") && !adjusted.contains(setting)
-        guard !automatic, let x = cam.values[setting] else { return "Auto" }
-        return value(x, for: setting)
+    private func measured(_ setting:String) -> Double? {
+        guard let lens = selected, cam.ready, !cam.busy else { return nil }
+        switch setting {
+        case "ISO": return lens.iso > 0 ? Double(lens.iso) : nil
+        case "Time":
+            let t = lens.exposureDuration.seconds
+            return t.isFinite && t > 0 ? log2(t) : nil
+        case "WB":
+            let kelvin = ReadKelvin(lens)
+            return kelvin.isFinite && kelvin > 0 ? Double(kelvin) : nil
+        case "Focus": return Double(lens.lensPosition)
+        case "Zoom": return Double(lens.videoZoomFactor)
+        default: return Double(lens.exposureTargetBias)
+        }
     }
 
-    private func instrumentButton(_ setting: String) -> some View {
+    private func instrumentButton(_ setting:String) -> some View {
         let active = key == setting
+        let manual = ["ISO","Time"].contains(setting) ? cam.manualExposure || cam.exposureHeld : adjusted.contains(setting)
+        let live = measured(setting)
+        let reading = (live ?? cam.values[setting]).map { value($0,for:setting) } ?? "–"
+        let label = setting == "Time" ? "SPEED" : setting.uppercased()
         return Button {
             withAnimation(animation) { key = active ? "" : setting }
         } label: {
-            VStack(spacing: 3) {
-                Text(setting.uppercased()).tracking(0.6).font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(active ? Color.signal : Color.white.opacity(0.68))
-                Text(readout(setting)).font(.system(size: 13, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(active || adjusted.contains(setting) ? Color.signal : .white)
+            VStack(spacing:4) {
+                HStack(spacing:3) {
+                    if manual { Circle().fill(Color.signal).frame(width:4,height:4) }
+                    Text(label).tracking(0.6).font(.system(size:9,weight:.semibold))
+                }.foregroundStyle(active ? Color.signal : .white.opacity(0.72))
+                Text(reading).font(.system(size:13,weight:.semibold,design:.monospaced))
+                    .foregroundStyle(active || manual ? Color.signal : .white)
             }
             .lineLimit(1).minimumScaleFactor(0.58)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background(active ? Color.signal.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .frame(maxWidth:.infinity,minHeight:44)
+            .background(active ? Color.signal.opacity(0.15) : .clear,in:RoundedRectangle(cornerRadius:9))
             .contentShape(Rectangle())
         }
-        .accessibilityLabel(name(setting)).accessibilityValue(readout(setting))
-        .accessibilityHint(active ? "Hide slider" : "Show slider")
+        .accessibilityLabel(name(setting)).accessibilityValue((manual ? "Manual " : "Live ") + reading)
+        .accessibilityHint(active ? "Hide adjustment" : "Adjust " + name(setting))
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    private var controls: some View {
-        HStack(spacing: 1) {
-            ForEach(["EV", "ISO", "Time", "WB", "Focus", "Zoom"], id: \.self) { k in
-                if !(gate && k == "Zoom"), let limits = cam.ranges[k], limits.lowerBound < limits.upperBound {
-                    instrumentButton(k)
+    private func controls(at date:Date) -> some View {
+        let offset = Double(selected?.exposureTargetOffset ?? 0)
+        return VStack(spacing:0) {
+            HStack(spacing:1) {
+                ForEach(["EV","ISO","Time","WB","Focus","Zoom"],id:\.self) { k in
+                    if !(gate && k == "Zoom"), let range = cam.ranges[k], range.lowerBound < range.upperBound {
+                        instrumentButton(k)
+                    }
                 }
             }
+            ExposureScale(offset:offset)
         }
-        .padding(.horizontal, 3).padding(.vertical, 2)
+        .padding(.horizontal,3).padding(.bottom,5)
         .disabled(!cam.ready || cam.busy || remaining > 0)
     }
 
@@ -635,12 +674,16 @@ struct Finder: View {
     @ViewBuilder private var adjustment: some View {
         if let range = cam.ranges[key], range.lowerBound < range.upperBound {
             let setting = key
-            let current = min(range.upperBound, max(range.lowerBound, cam.values[setting] ?? range.lowerBound))
+            let sensor = measured(setting)
+            let automatic = !adjusted.contains(setting) && !(cam.manualExposure && ["ISO","Time"].contains(setting))
+            let initial = automatic ? sensor ?? cam.values[setting] : cam.values[setting]
+            let current = min(range.upperBound,max(range.lowerBound,initial ?? range.lowerBound))
             HStack(spacing: 6) {
                 Button(setting == "Zoom" ? "1x" : (["ISO","Time"].contains(setting) ? "Auto AE" : "Auto")) { releaseControl(setting) }
                     .font(.caption.bold()).frame(minWidth: 44, minHeight: 44)
                     .accessibilityLabel(["ISO","Time"].contains(setting) ? "Auto exposure" : "Reset " + name(setting)).disabled(frozen)
                 Slider(value: Binding(get: { current }, set: { adjust(setting, to: $0) }), in: range)
+                    .tint(.signal)
                     .accessibilityLabel(name(setting))
                     .accessibilityValue(value(current, for: setting))
                 Text(value(current, for: setting))
@@ -741,7 +784,20 @@ struct Finder: View {
                 .font(.callout.weight(.medium))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 12).padding(.vertical, 9)
-            if needsSettings {
+            if let percent = cam.exportPercent, cam.busy {
+                ProgressView(value:Double(percent),total:100)
+                    .frame(width:210).tint(.signal)
+                Text("PNG · \(percent)%").font(.caption.monospaced()).padding(.vertical,8)
+            }
+            if cam.needsRestart {
+                Button("Start recovery preview") {
+                    key = ""; adjusted.removeAll(); studio = false; macro = false; stack = false; gate = false
+                    cam.start(recover:true)
+                }.frame(minHeight:44)
+                Button("View camera log") { openTools(2) }.frame(minHeight:44)
+            } else if cam.recoveryPreview, let mainLens {
+                Button("Restore full camera") { change(mainLens) }.frame(minHeight:44)
+            } else if needsSettings {
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                 }.frame(minHeight: 44)
@@ -805,7 +861,7 @@ struct Finder: View {
                 if remaining > 0 {
                     Text("\(remaining)").font(.system(size: 86, weight: .thin))
                         .shadow(radius: 8).monospacedDigit()
-                } else if !cam.status.isEmpty && !(stacking && cam.busy) {
+                } else if (!cam.status.isEmpty || cam.recoveryPreview || cam.needsRestart) && !(stacking && cam.busy) {
                     status.frame(maxHeight: .infinity, alignment: cam.ready ? .top : .center)
                 } else if let started, cam.recording {
                     Text(started, style: .timer).font(.headline.monospacedDigit())
@@ -840,7 +896,18 @@ struct Finder: View {
                     Spacer(minLength: 0)
                     if key.isEmpty {
                         if macro { macroChoice }
-                        else if selected?.position == .back { optics }
+                        else {
+                            HStack(spacing:10) {
+                                if selected?.position == .back { optics }
+                                if showControls && !cam.manualExposure && selected?.isExposureModeSupported(.locked) == true {
+                                    Button { cam.holdExposure() } label: {
+                                        Label(cam.exposureHeld ? "AE LOCK" : "AE",systemImage:cam.exposureHeld ? "lock.fill" : "lock.open")
+                                            .font(.caption.bold()).foregroundStyle(cam.exposureHeld ? Color.signal : .white)
+                                            .padding(.horizontal,12).frame(height:44).instrument(true)
+                                    }.disabled(frozen)
+                                }
+                            }
+                        }
                     } else {
                         adjustment.frame(maxWidth: 400).transition(.opacity)
                     }
@@ -940,7 +1007,7 @@ struct Finder: View {
             .contentShape(Circle())
             .animation(animation, value: cam.recording)
         }
-        .disabled(!cancel && (!cam.ready || cam.busy))
+        .disabled(!cancel && (!cam.ready || cam.busy || cam.recoveryPreview))
         .accessibilityLabel(shutterLabel)
     }
 
@@ -994,14 +1061,18 @@ struct Finder: View {
 
     @ViewBuilder private var meters: some View {
         if stacking { macroPanel }
-        else if cam.ready || !cam.ranges.isEmpty { controls }
+        else if cam.ready && !cam.recoveryPreview {
+            TimelineView(.periodic(from:.now,by:0.35)) { context in
+                controls(at:context.date)
+            }
+        }
     }
 
     private var deck: some View {
         meters
             .padding(.horizontal,6)
             .frame(maxWidth:480,minHeight:48)
-            .background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:15,style:.continuous))
+            .background(.black.opacity(0.76),in:RoundedRectangle(cornerRadius:15,style:.continuous))
             .overlay {
                 RoundedRectangle(cornerRadius:15,style:.continuous)
                     .strokeBorder(.white.opacity(0.095),lineWidth:0.7)
@@ -1253,7 +1324,7 @@ private struct CameraSettings: View {
                             Text("PHOTERYN").font(.headline).tracking(1.5)
                             Text("Version " + CaptureEntry.buildLabel).font(.footnote.monospaced())
                                 .foregroundStyle(.secondary).textSelection(.enabled)
-                            if let step = CaptureCheckpoint.previous {
+                            if let step = CaptureCheckpoint.interruptedSetup ?? CaptureCheckpoint.previous {
                                 Text("Last interrupted step\n" + step)
                                     .font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
                             }
@@ -1263,9 +1334,9 @@ private struct CameraSettings: View {
                 Section {
                     NavigationLink("Capture log") {
                         ScrollView {
-                            Text(captureLog).font(.caption.monospaced()).textSelection(.enabled).padding()
+                            Text(captureLog.isEmpty ? (CaptureCheckpoint.interruptedSetup ?? "No events recorded yet.") : captureLog).font(.caption.monospaced()).textSelection(.enabled).padding()
                         }.navigationTitle("Capture log").toolbar {
-                            ShareLink(item:captureLog) { Image(systemName:"square.and.arrow.up") }
+                            ShareLink(item:(CaptureCheckpoint.interruptedSetup ?? "") + "\n" + captureLog) { Image(systemName:"square.and.arrow.up") }
                         }
                     }
                 }
