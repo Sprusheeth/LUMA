@@ -197,7 +197,7 @@ private func exposureNote(_ data:Data) -> String {
 }
 
 private var singleDetail: Bool {
-    UserDefaults.standard.bool(forKey:"photeryn.singleDetail15")
+    UserDefaults.standard.object(forKey:"photeryn.singleDetail15") as? Bool ?? true
 }
 
 private var detailEnabled: Bool {
@@ -751,6 +751,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         let filming = video, policy = resolution, manual = manualExposure
         let encoder = codec, hdr = profile?.hdr == true, rate = bitrate, chosen = profile
+        if filming { CaptureCheckpoint.log("Video · " + (chosen?.name ?? "Auto") + " · " + encoder + " · " + (rate == 0 ? "Auto" : "\(rate) Mbps")) }
         // Ask before capture. Deferred intermediates can expire while a prompt is open.
         PHPhotoLibrary.requestAuthorization(for:.addOnly) { [self] state in
             guard state == .authorized || state == .limited else {
@@ -960,8 +961,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 pauseForStill()
             }
             notice(captureMode + " · saving original to Photos")
-            if let staged, !shot.proxy, !singleDetail {
-                submit(staged,originalType:CGImageSourceCreateWithData(shot.data as CFData,nil).flatMap { CGImageSourceGetType($0) as String? })
+            if let staged, !shot.proxy, !singleDetail, let type = CGImageSourceCreateWithData(shot.data as CFData,nil).flatMap({ CGImageSourceGetType($0) as String? }) {
+                submit(staged,originalType:type)
             } else { submit(staged, bytes:shot.data, proxy:shot.proxy) }
         }
     }
@@ -1012,7 +1013,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         DispatchQueue.global(qos:.userInitiated).async { [self] in
             do {
                 let thumbnail = CaptureEntry.enabled ? BandPreview() : nil
+                let start = ProcessInfo.processInfo.systemUptime
                 let rendered = try autoreleasepool { try Merge(thumbnail:thumbnail).developPhoto(bytes) }
+                CaptureCheckpoint.log(String(format:"Detail render + PNG · %.2f s",ProcessInfo.processInfo.systemUptime-start))
                 let pending: URL
                 do {
                     let target = CaptureStore.directory.appendingPathComponent(entry.id.uuidString + "-Detail.png")
@@ -1026,6 +1029,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 PHPhotoLibrary.shared().performChanges({
                     let options = PHAssetResourceCreationOptions()
                     options.originalFilename = entry.stem + "-Detail.png"
+                    // No second PNG read is needed when the streamed preview is ready.
+                    options.shouldMoveFile = thumbnail?.image != nil && pending.deletingLastPathComponent().path == CaptureStore.directory.path
                     PHAssetCreationRequest.forAsset().addResource(with:.photo,fileURL:pending,options:options)
                 }) { [self] ok,error in
                     guard ok else {
@@ -1111,6 +1116,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 let suffix = originalType.flatMap { UTType($0)?.preferredFilenameExtension }.map { "-Original." + $0 }
                 let resource = options(suffix ?? ("." + url.pathExtension))
                 if let originalType { resource.uniformTypeIdentifier = originalType }
+                if stack && thumbnail?.image != nil { resource.shouldMoveFile = true }
                 request.addResource(with:isMovie ? .video : .photo,fileURL:url,options:resource)
             }
         }) { [self] ok,error in
@@ -1427,7 +1433,7 @@ private final class RateRecorder: NSObject, AVCaptureVideoDataOutputSampleBuffer
         writer.add(input)
         var mic:AVAssetWriterInput?
         if audio.connection(with:.audio) != nil {
-            guard let opts = audio.recommendedAudioSettingsForAssetWriter(writingTo:.mov) as? [String:Any],
+            guard let opts = audio.recommendedAudioSettingsForAssetWriter(writingTo:.mov),
                   writer.canApply(outputSettings:opts,forMediaType:.audio) else { throw Problem("Audio settings unavailable.") }
             let track = AVAssetWriterInput(mediaType:.audio,outputSettings:opts)
             track.expectsMediaDataInRealTime = true

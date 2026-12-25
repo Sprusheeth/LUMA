@@ -242,7 +242,7 @@ struct Finder: View {
     @State private var lab = false
     @State private var page = 0
     @AppStorage("photeryn.detail") private var detail = true
-    @AppStorage("photeryn.singleDetail15") private var singleDetail = false
+    @AppStorage("photeryn.singleDetail15") private var singleDetail = true
     @State private var previousSize = ""
     private func openTools(_ index:Int) {
         if cam.torchLevel > 0 { cam.light(0) }
@@ -1237,7 +1237,7 @@ private struct CameraSettings: View {
     @AppStorage("photeryn.studioCount") private var studioCount = 4
     @AppStorage("photeryn.handheld") private var handheld = false
     @AppStorage("photeryn.detail") private var detail = true
-    @AppStorage("photeryn.singleDetail15") private var singleDetail = false
+    @AppStorage("photeryn.singleDetail15") private var singleDetail = true
     @AppStorage("photeryn.history") private var history = true
     @AppStorage("photeryn.planes") private var planes = 9
     @AppStorage("photeryn.keepAnchor") private var keep = true
@@ -1271,7 +1271,7 @@ private struct CameraSettings: View {
                 }
                 Section {
                     if !camera.video && !camera.sizes.isEmpty { PhotoSizes(camera:camera) }
-                    Toggle("Extra Detail PNG · single shots",isOn:$singleDetail)
+                    Toggle("Detail processing · single shots",isOn:$singleDetail)
                     Toggle("Develop stacks",isOn:$detail)
                     if detail || singleDetail {
                         Picker("Colour",selection:$look) {
@@ -1279,7 +1279,7 @@ private struct CameraSettings: View {
                         }
                     }
                 } header: { Text("Image quality") } footer: {
-                    Text("Single shots save the native file directly. Optional Detail adds a slower 16-bit PNG for HEIF and JPEG. 24 MP uses deferred processing in Photos without a second PNG. Maximum requests the largest eligible size. Light, zoom and flash can affect delivery. RAW, manual exposure and stacks use separate size limits.")
+                    Text("Single shots save the native file first. Detail develops a full-size 16-bit PNG for HEIF and JPEG. 24 MP uses deferred processing in Photos without a second PNG. Maximum requests the largest eligible size. Light, zoom and flash can affect delivery. RAW, manual exposure and stacks use separate size limits.")
                 }
                 Section {
                     Toggle("Keep full frame",isOn:$fullFrame)

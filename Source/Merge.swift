@@ -33,6 +33,44 @@ final class BandPreview {
     }
 }
 
+// Raw DEFLATE blocks start on byte boundaries and use no earlier dictionary.
+// Two bounded workers overlap PNG compression with the next Core Image render.
+private final class PNGBlock: @unchecked Sendable {
+    private let ready = DispatchGroup()
+    private var bytes: Data?
+    init(scan:Data, last:Bool) {
+        ready.enter()
+        DispatchQueue.global(qos:.userInitiated).async { [self] in
+            defer { ready.leave() }
+            var stream = z_stream()
+            guard deflateInit2_(&stream,Z_BEST_SPEED,Z_DEFLATED,-15,8,Z_DEFAULT_STRATEGY,
+                                ZLIB_VERSION,Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return }
+            defer { deflateEnd(&stream) }
+            var compressed = Data(count:Int(deflateBound(&stream,uLong(scan.count))) + 64)
+            let valid = scan.withUnsafeBytes { input in
+                compressed.withUnsafeMutableBytes { output -> Bool in
+                    stream.next_in = UnsafeMutablePointer(mutating:input.bindMemory(to:Bytef.self).baseAddress)
+                    stream.avail_in = uInt(input.count)
+                    stream.next_out = output.bindMemory(to:Bytef.self).baseAddress
+                    stream.avail_out = uInt(output.count)
+                    defer { stream.next_in = nil; stream.next_out = nil }
+                    let code = deflate(&stream,last ? Z_FINISH : Z_SYNC_FLUSH)
+                    return code == (last ? Z_STREAM_END : Z_OK) && stream.avail_in == 0 && stream.avail_out > 0
+                }
+            }
+            if valid {
+                compressed.count = Int(stream.total_out)
+                bytes = compressed
+            }
+        }
+    }
+    func take() throws -> Data {
+        ready.wait()
+        guard let bytes else { throw Problem("PNG compression failed.") }
+        return bytes
+    }
+}
+
 struct Merge {
     private let thumbnail: BandPreview?
     init(thumbnail: BandPreview? = nil) { self.thumbnail = thumbnail }
@@ -582,9 +620,10 @@ struct Merge {
         color.append(profile.prefix(Int(length)))
         try chunk("iCCP",color)
 
-        var stream = z_stream()
-        guard deflateInit_(&stream,2,ZLIB_VERSION,Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw failure }
-        defer { deflateEnd(&stream) }
+        // RFC 1950 wrapper for a single stream of ordered RFC 1951 blocks.
+        try chunk("IDAT",Data([0x78,0x01]))
+        var checksum:uLong = 1
+        var pending:[PNGBlock] = []
         let bottom = CIImage(color:.white).cropped(to:CGRect(x:0,y:0,width:1,height:1))
         var probe = [UInt16](repeating:0,count:8)
         probe.withUnsafeMutableBytes {
@@ -593,7 +632,7 @@ struct Merge {
         }
         guard abs(Int(probe[0])-Int(probe[4])) > 32768 else { throw failure }
         let reverse = probe[0] > probe[4]
-        let rows = max(1,min(128,524288/w))
+        let rows = max(1,min(256,524288/w))
         let strideBytes = w*8
         let step = (max(w,h)+1599)/1600
         let tw = (w+step-1)/step, th = (h+step-1)/step
@@ -611,7 +650,7 @@ struct Merge {
                               format:.RGBA16,colorSpace:display)
                 }
                 var scan = Data(count:n*(strideBytes+1))
-                try scan.withUnsafeMutableBytes { raw in
+                scan.withUnsafeMutableBytes { raw in
                     let dst = raw.bindMemory(to:UInt8.self)
                     for row in 0..<n {
                         let start = (reverse ? n-1-row : row)*w*4
@@ -622,41 +661,32 @@ struct Merge {
                         }
                         let base = row*(strideBytes+1)
                         dst[base] = 1 // PNG Sub, eight bytes per pixel
+                        var previous = SIMD8<UInt8>(repeating:0)
                         for x in 0..<w {
                             let offset = start+x*4
                             let alpha = UInt32(pixels[offset+3])
-                            for k in 0..<4 {
-                                var value = UInt32(pixels[offset+k])
-                                if k < 3 && alpha > 0 && alpha < 65535 {
-                                    value = min(65535,(value*65535+alpha/2)/alpha)
+                            if alpha > 0 && alpha < 65535 {
+                                for k in 0..<3 {
+                                    let value = UInt32(pixels[offset+k])
+                                    pixels[offset+k] = UInt16(min(65535,(value*65535+alpha/2)/alpha))
                                 }
-                                let j = base+1+x*8+k*2
-                                dst[j] = UInt8(value >> 8) &- (x == 0 ? 0 : UInt8(pixels[offset+k-4] >> 8))
-                                dst[j+1] = UInt8(truncatingIfNeeded:value) &- (x == 0 ? 0 : UInt8(truncatingIfNeeded:pixels[offset+k-4]))
-                                pixels[offset+k] = UInt16(value)
                             }
+                            let rgba = SIMD4<UInt16>(pixels[offset].bigEndian,pixels[offset+1].bigEndian,
+                                                    pixels[offset+2].bigEndian,pixels[offset+3].bigEndian)
+                            let current = unsafeBitCast(rgba,to:SIMD8<UInt8>.self)
+                            let delta = current &- previous
+                            raw.storeBytes(of:delta,toByteOffset:base+1+x*8,as:SIMD8<UInt8>.self)
+                            previous = current
                         }
                     }
-                    stream.next_in = dst.baseAddress
-                    stream.avail_in = uInt(dst.count)
-                    defer { stream.next_in = nil }
-                    let last = top+n == h
-                    var output = Data(count:262144)
-                    while true {
-                        let code = output.withUnsafeMutableBytes { buf -> Int32 in
-                            stream.next_out = buf.bindMemory(to:Bytef.self).baseAddress
-                            stream.avail_out = uInt(buf.count)
-                            defer { stream.next_out = nil }
-                            return deflate(&stream,last ? Z_FINISH : Z_NO_FLUSH)
-                        }
-                        guard code == Z_OK || code == Z_STREAM_END else { throw failure }
-                        let used = output.count-Int(stream.avail_out)
-                        if used > 0 { try chunk("IDAT",output.prefix(used)) }
-                        if code == Z_STREAM_END || (!last && stream.avail_in == 0) { break }
-                    }
+                    checksum = adler32(checksum,dst.baseAddress,uInt(dst.count))
                 }
+                if pending.count == 2 { try chunk("IDAT",pending.removeFirst().take()) }
+                pending.append(PNGBlock(scan:scan,last:top+n == h))
             }
         }
+        for block in pending { try chunk("IDAT",block.take()) }
+        try chunk("IDAT",word(Int(checksum)))
         try chunk("IEND",Data())
         try out.synchronize()
         thumbnail?.finish(small,width:tw,height:th,space:display)
