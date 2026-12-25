@@ -100,19 +100,22 @@ final class LensView: UIView {
 
 struct Preview: UIViewRepresentable {
     let camera: Camera
+    let fill: Bool
     let device: AVCaptureDevice?
     let onFocus: (CGPoint) -> Void
 
     func makeUIView(context: Context) -> LensView {
         let v = LensView()
         v.preview.session = camera.session
-        v.preview.videoGravity = .resizeAspect
+        v.preview.videoGravity = fill ? .resizeAspectFill : .resizeAspect
         v.focus = onFocus
         v.addGestureRecognizer(UITapGestureRecognizer(target: v, action: #selector(LensView.tapped(_:))))
         return v
     }
 
     func updateUIView(_ view: LensView, context: Context) {
+        let gravity: AVLayerVideoGravity = fill ? .resizeAspectFill : .resizeAspect
+        if view.preview.videoGravity != gravity { view.preview.videoGravity = gravity }
         view.focus = onFocus
         view.attach(device)
     }
@@ -191,7 +194,16 @@ private struct GateOverlay: View {
     }
 }
 
+private struct FinderBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
 struct Finder: View {
+    @AppStorage("photeryn.fillFinder") private var fillFinder = true
+    private var immersive: Bool { fillFinder && !gate }
     @State private var gate = false
     @State private var showControls = false
     @State private var loupe = false
@@ -406,6 +418,9 @@ struct Finder: View {
             Menu {
                 Button { openTools(2) } label: { Label("Settings",systemImage:"gearshape") }
                 Button { openTools(1) } label: { Label("Merge Lab",systemImage:"square.stack.3d.up") }
+                if !gate {
+                    Toggle(isOn:$fillFinder) { Label("Fill screen · preview only",systemImage:"viewfinder") }
+                }
                 Toggle(isOn: $grid) { Label("Grid", systemImage: "grid") }
                 Toggle(isOn: $level) { Label("Horizon level", systemImage: "level") }
                 if !cam.video {
@@ -496,12 +511,13 @@ struct Finder: View {
                 } label: {
                     Text(item)
                         .font(.system(size:13,weight:active ? .semibold : .medium))
-                        .foregroundStyle(active ? Color.black : Color.white.opacity(0.85))
+                        .foregroundStyle(active ? Color.signal : Color.white.opacity(0.92))
+                        .shadow(color:.black.opacity(0.85),radius:3,y:1)
                         .lineLimit(1).minimumScaleFactor(0.68)
                         .frame(maxWidth:.infinity,minHeight:44)
                         .background {
                             if active {
-                                Capsule().fill(Color.signal)
+                                Capsule().fill(.white.opacity(0.14))
                                     .matchedGeometryEffect(id:"mode",in:selection).padding(3)
                             }
                         }
@@ -513,7 +529,8 @@ struct Finder: View {
             }
         }
         .padding(2)
-        .background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:25,style:.continuous))
+        .background(.black.opacity(0.42),in:RoundedRectangle(cornerRadius:25,style:.continuous))
+        .overlay { RoundedRectangle(cornerRadius:25).strokeBorder(.white.opacity(0.13),lineWidth:0.6).allowsHitTesting(false) }
         .frame(maxWidth: vertical ? 78 : 440)
         .animation(animation, value: mode)
     }
@@ -711,23 +728,50 @@ struct Finder: View {
         cam.tap(point)
     }
 
-    private func viewfinder(wide: Bool) -> some View {
+    // One preview layer stays connected as controls expand and the phone rotates.
+    // Only the preview gravity changes. Capture dimensions and lens zoom stay untouched.
+    private func liveImage(_ proxy: GeometryProxy, _ anchor: Anchor<CGRect>?) -> some View {
+        let screen = CGRect(origin:.zero,size:proxy.size)
+        let rect = immersive ? screen : (anchor.map { proxy[$0] } ?? screen)
         let ratio: CGFloat = cam.video ? 16.0/9.0 : 4.0/3.0
-        return ZStack {
-            Preview(camera: cam, device: cam.ready ? selected : nil, onFocus: focus)
-                .allowsHitTesting(!frozen)
-                .accessibilityLabel("Camera preview")
-                .scaleEffect(loupe ? 3 : 1)
-                .overlay {
-                    Group {
-                        if loupe { Color.clear.allowsHitTesting(false) }
-                        else if gate && !cam.video { GateOverlay(guide:guide,grid:grid) }
+        let aspect = screen.width > screen.height ? ratio : 1 / ratio
+        let width = immersive ? rect.width : min(rect.width,rect.height * aspect)
+        let height = immersive ? rect.height : width / aspect
+        return Preview(camera:cam,fill:immersive,device:cam.ready ? selected : nil,onFocus:focus)
+            .frame(width:rect.width,height:rect.height)
+            .scaleEffect(loupe ? 3 : 1)
+            .clipped()
+            .contentShape(Rectangle())
+            .allowsHitTesting(!frozen)
+            .accessibilityLabel(immersive ? "Full screen preview, edges cropped" : "Full frame preview")
+            .overlay {
+                ZStack {
+                    if !loupe {
+                        if gate && !cam.video { GateOverlay(guide:guide,grid:grid) }
                         else { CompositionGuides(grid:grid,macro:macro) }
                     }
-                        .aspectRatio(wide ? ratio : 1 / ratio, contentMode: .fit)
-                    if level && cam.ready { HorizonGuide().allowsHitTesting(false) }
+                    if level && cam.ready { HorizonGuide() }
+                }.frame(width:width,height:height).allowsHitTesting(false)
+            }
+            .overlay {
+                if immersive {
+                    LinearGradient(stops:[
+                        .init(color:.black.opacity(0.60),location:0),
+                        .init(color:.clear,location:0.22),
+                        .init(color:.clear,location:0.68),
+                        .init(color:.black.opacity(0.66),location:1)
+                    ], startPoint:.top,endPoint:.bottom).allowsHitTesting(false)
                 }
-                .clipped()
+            }
+            .position(x:rect.midX,y:rect.midY)
+    }
+
+    private func viewfinder(wide: Bool) -> some View {
+        ZStack {
+            Color.clear.allowsHitTesting(false)
+                .anchorPreference(key:FinderBounds.self,value:.bounds) { $0 }
+                .padding(.top,wide ? 48 : 0)
+                .padding(.bottom,(!stacking || macro) ? 52 : 0)
             Group {
                 if remaining > 0 {
                     Text("\(remaining)").font(.system(size: 86, weight: .thin))
@@ -862,6 +906,8 @@ struct Finder: View {
                 }
             }
             .frame(width: 76, height: 76)
+            .background(.black.opacity(0.26),in:Circle())
+            .shadow(color:.black.opacity(0.32),radius:6,y:2)
             .contentShape(Circle())
             .animation(animation, value: cam.recording)
         }
@@ -940,7 +986,7 @@ struct Finder: View {
             viewfinder(wide:false).frame(maxWidth:.infinity,maxHeight:.infinity)
             if stacking || showControls { deck.padding(.horizontal,10) }
             modes(vertical:false).padding(.horizontal,10)
-            captureRail(vertical:false).padding(.horizontal,28).padding(.vertical,4)
+            captureRail(vertical:false).padding(.horizontal,28).padding(.vertical,8)
         }
     }
 
@@ -967,9 +1013,14 @@ struct Finder: View {
             }
             .frame(width:geo.size.width,height:geo.size.height)
         }
+        .backgroundPreferenceValue(FinderBounds.self) { anchor in
+            GeometryReader { proxy in liveImage(proxy,anchor) }
+                .ignoresSafeArea(.container,edges:.all)
+        }
+        .statusBarHidden(true)
         .foregroundStyle(.white)
         .buttonStyle(.plain)
-        .background(.black)
+        .background(Color.black.ignoresSafeArea())
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .sensoryFeedback(.selection, trigger: mode)
         .sensoryFeedback(.selection, trigger: key)
@@ -993,6 +1044,15 @@ struct Finder: View {
             }
         }
         .onChange(of: cam.recording) { _, recording in started = recording ? Date() : nil }
+        .task(id:cam.status) {
+            let message = cam.status
+            guard message.contains("saved to Photos"), !message.contains("only"),
+                  !message.contains("unavailable"), !message.contains("pending"),
+                  !message.contains("failed"), !message.contains("incomplete"),
+                  !message.contains("developing"), !message.contains("first frame") else { return }
+            do { try await Task.sleep(for:.seconds(2.5)) } catch { return }
+            if !cam.busy && cam.status == message { cam.status = "" }
+        }
         .onChange(of: cam.status) { _, message in
             if !message.isEmpty && !cam.busy {
                 UIAccessibility.post(notification: .announcement, argument: message)
@@ -1130,6 +1190,7 @@ private struct Gallery: View {
 }
 
 private struct CameraSettings: View {
+    @AppStorage("photeryn.fillFinder") private var fillFinder = true
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var camera: Camera
     @AppStorage("photeryn.look") private var look = RenderLook.natural.rawValue
@@ -1202,9 +1263,12 @@ private struct CameraSettings: View {
                 } header: { Text("Files") } footer: {
                     Text("Stacks can keep the first exposure alongside the result. Large captures need temporary disk space. Gallery keeps local previews and capture notes until removed, even if you delete the photo in Photos.")
                 }
-                Section("Viewfinder") {
+                Section {
+                    Toggle("Fill screen",isOn:$fillFinder)
                     Toggle("Grid",isOn:$grid)
                     Toggle("Horizon level",isOn:$level)
+                } header: { Text("Viewfinder") } footer: {
+                    Text("Fill screen crops only the live preview. Turn it off to see the full camera frame. Open Gate always shows the full frame for accurate guides.")
                 }
                 Section {
                     if let url = URL(string:UIApplication.openSettingsURLString) {
